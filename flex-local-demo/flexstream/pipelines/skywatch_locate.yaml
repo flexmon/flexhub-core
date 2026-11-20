@@ -1,0 +1,65 @@
+# flex-local-demo — Skywatch L2 pipeline: skywatch_locate (SIMULATION; SKYWATCH-PLAN.md §7–8).
+#
+# The acoustic fusion: the sensors' detections -> located, tracked threats, and
+# the sensors locating each one, per 1-second slot of event time.
+#
+#   avro_decode(skywatch.sensor.detections) -> acoustic_locate (outputs: tracks, contacts)
+#     -> Kafka: skywatch.tracks, skywatch.contacts
+#
+# One stage instance feeds both topics, so track ids and colours agree between the
+# tracks layer and the sensors' halo; the skywatch_tracks / skywatch_contacts jobs
+# write them to GFB. No files here: the output block has no bucket.
+#
+# Time: arrival_ms runs on the simulated clock (SKYWATCH_COMPRESSION× real time).
+# `lateness` is in real (event-time) seconds and is most of the job's delay: a
+# slot's tracks leave ≈ lateness + 0.5 s after it ends — at 10× each real second is
+# ten simulated ones. 2 s (20 simulated: ≈ 7 km of sound) is as good as waiting for
+# the far sensors (scored on a replay: same coverage and accuracy as 5 s): followed
+# tracks claim each sound as soon as enough sensors heard it, and a blind fix needs
+# only the nearest, who hear first. At another compression, scale it.
+name: skywatch_locate
+version: 1
+
+auth:
+  username_env: KAFKA_SVC_USER
+  password_secret: KAFKA_SVC_PASSWORD
+  password_env: KAFKA_SVC_PASSWORD
+
+source:
+  type: kafka
+  env: DEV
+  topic_id: skywatch.sensor.detections
+  topic_name: skywatch.sensor.detections   # -> schema subject "skywatch.sensor.detections-value"
+  format: avro
+  consumer_group: skywatch_locate-cg
+  startup_mode: latest-offset
+  event_watermark: event_ts
+
+stages:
+  - type: acoustic_locate
+    slot: 1s
+    lateness: 2s
+    sound_speed_ms: 337.5          # night air ≈ 10 °C (the simulator's)
+    targets: /etc/flexstream/skywatch/targets.geojson
+    outputs: [tracks, contacts]
+
+loopback:
+  - env: DEV
+    table: tracks
+    topic_id: skywatch.tracks
+    topic_name: skywatch.tracks            # -> subject "skywatch.tracks-value"
+    format: avro
+    avro_schema_path: /etc/flexstream/schemas/skywatch_track.avsc
+    key_column: track_id
+    compression: lz4
+  - env: DEV
+    table: contacts
+    topic_id: skywatch.contacts
+    topic_name: skywatch.contacts          # -> subject "skywatch.contacts-value"
+    format: avro
+    avro_schema_path: /etc/flexstream/schemas/skywatch_contact.avsc
+    key_column: sensor_id
+    compression: lz4
+
+output:
+  format: gfb                              # unused: no bucket, no files

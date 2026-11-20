@@ -1,0 +1,175 @@
+diff -ru a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs	2026-10-09 21:50:17
++++ b/src/lib.rs	2026-10-09 21:50:17
+@@ -495,7 +495,7 @@
+ //!
+ 
+ #[cfg(all(
+-    target_arch = "wasm32",
++    target_family = "wasm",
+     any(feature = "gcp", feature = "aws", feature = "azure", feature = "http")
+ ))]
+ compile_error!("Features 'gcp', 'aws', 'azure', 'http' are not supported on wasm.");
+@@ -505,7 +505,7 @@
+ #[cfg(feature = "azure")]
+ pub mod azure;
+ pub mod buffered;
+-#[cfg(not(target_arch = "wasm32"))]
++#[cfg(not(target_family = "wasm"))]
+ pub mod chunked;
+ pub mod delimited;
+ #[cfg(feature = "gcp")]
+@@ -513,7 +513,7 @@
+ #[cfg(feature = "http")]
+ pub mod http;
+ pub mod limit;
+-#[cfg(not(target_arch = "wasm32"))]
++#[cfg(not(target_family = "wasm"))]
+ pub mod local;
+ pub mod memory;
+ pub mod path;
+@@ -557,7 +557,7 @@
+ pub use util::{coalesce_ranges, collect_bytes, GetRange, OBJECT_STORE_COALESCE_DEFAULT};
+ 
+ use crate::path::Path;
+-#[cfg(not(target_arch = "wasm32"))]
++#[cfg(not(target_family = "wasm"))]
+ use crate::util::maybe_spawn_blocking;
+ use async_trait::async_trait;
+ use bytes::Bytes;
+@@ -565,7 +565,7 @@
+ use futures::{stream::BoxStream, StreamExt, TryStreamExt};
+ use snafu::Snafu;
+ use std::fmt::{Debug, Formatter};
+-#[cfg(not(target_arch = "wasm32"))]
++#[cfg(not(target_family = "wasm"))]
+ use std::io::{Read, Seek, SeekFrom};
+ use std::ops::Range;
+ use std::sync::Arc;
+@@ -1047,7 +1047,7 @@
+     pub async fn bytes(self) -> Result<Bytes> {
+         let len = self.range.end - self.range.start;
+         match self.payload {
+-            #[cfg(not(target_arch = "wasm32"))]
++            #[cfg(not(target_family = "wasm"))]
+             GetResultPayload::File(mut file, path) => {
+                 maybe_spawn_blocking(move || {
+                     file.seek(SeekFrom::Start(self.range.start as _))
+@@ -1066,7 +1066,7 @@
+                 .await
+             }
+             GetResultPayload::Stream(s) => collect_bytes(s, Some(len)).await,
+-            #[cfg(target_arch = "wasm32")]
++            #[cfg(target_family = "wasm")]
+             _ => unimplemented!("File IO not implemented on wasm32."),
+         }
+     }
+@@ -1087,13 +1087,13 @@
+     /// no additional complexity or overheads
+     pub fn into_stream(self) -> BoxStream<'static, Result<Bytes>> {
+         match self.payload {
+-            #[cfg(not(target_arch = "wasm32"))]
++            #[cfg(not(target_family = "wasm"))]
+             GetResultPayload::File(file, path) => {
+                 const CHUNK_SIZE: usize = 8 * 1024;
+                 local::chunked_stream(file, path, self.range, CHUNK_SIZE)
+             }
+             GetResultPayload::Stream(s) => s,
+-            #[cfg(target_arch = "wasm32")]
++            #[cfg(target_family = "wasm")]
+             _ => unimplemented!("File IO not implemented on wasm32."),
+         }
+     }
+diff -ru a/src/local.rs b/src/local.rs
+--- a/src/local.rs	2026-10-09 21:50:17
++++ b/src/local.rs	2026-10-09 21:50:17
+@@ -1552,7 +1552,7 @@
+     }
+ }
+ 
+-#[cfg(not(target_arch = "wasm32"))]
++#[cfg(not(target_family = "wasm"))]
+ #[cfg(test)]
+ mod not_wasm_tests {
+     use std::time::Duration;
+diff -ru a/src/parse.rs b/src/parse.rs
+--- a/src/parse.rs	2026-10-09 21:50:17
++++ b/src/parse.rs	2026-10-09 21:50:17
+@@ -15,7 +15,7 @@
+ // specific language governing permissions and limitations
+ // under the License.
+ 
+-#[cfg(not(target_arch = "wasm32"))]
++#[cfg(not(target_family = "wasm"))]
+ use crate::local::LocalFileSystem;
+ use crate::memory::InMemory;
+ use crate::path::Path;
+@@ -179,7 +179,7 @@
+     let path = Path::parse(path)?;
+ 
+     let store = match scheme {
+-        #[cfg(not(target_arch = "wasm32"))]
++        #[cfg(not(target_family = "wasm"))]
+         ObjectStoreScheme::Local => Box::new(LocalFileSystem::new()) as _,
+         ObjectStoreScheme::Memory => Box::new(InMemory::new()) as _,
+         #[cfg(feature = "aws")]
+diff -ru a/src/path/mod.rs b/src/path/mod.rs
+--- a/src/path/mod.rs	2026-10-09 21:50:17
++++ b/src/path/mod.rs	2026-10-09 21:50:17
+@@ -21,7 +21,7 @@
+ use percent_encoding::percent_decode;
+ use snafu::{ensure, ResultExt, Snafu};
+ use std::fmt::Formatter;
+-#[cfg(not(target_arch = "wasm32"))]
++#[cfg(not(target_family = "wasm"))]
+ use url::Url;
+ 
+ /// The delimiter to separate object namespaces, creating a directory structure.
+@@ -182,7 +182,7 @@
+         })
+     }
+ 
+-    #[cfg(not(target_arch = "wasm32"))]
++    #[cfg(not(target_family = "wasm"))]
+     /// Convert a filesystem path to a [`Path`] relative to the filesystem root
+     ///
+     /// This will return an error if the path contains illegal character sequences
+@@ -197,7 +197,7 @@
+         Self::from_absolute_path(absolute)
+     }
+ 
+-    #[cfg(not(target_arch = "wasm32"))]
++    #[cfg(not(target_family = "wasm"))]
+     /// Convert an absolute filesystem path to a [`Path`] relative to the filesystem root
+     ///
+     /// This will return an error if the path contains illegal character sequences,
+@@ -206,7 +206,7 @@
+         Self::from_absolute_path_with_base(path, None)
+     }
+ 
+-    #[cfg(not(target_arch = "wasm32"))]
++    #[cfg(not(target_family = "wasm"))]
+     /// Convert a filesystem path to a [`Path`] relative to the provided base
+     ///
+     /// This will return an error if the path contains illegal character sequences,
+@@ -349,7 +349,7 @@
+     }
+ }
+ 
+-#[cfg(not(target_arch = "wasm32"))]
++#[cfg(not(target_family = "wasm"))]
+ /// Given an absolute filesystem path convert it to a URL representation without canonicalization
+ pub(crate) fn absolute_path_to_url(path: impl AsRef<std::path::Path>) -> Result<Url, Error> {
+     Url::from_file_path(&path).map_err(|_| Error::InvalidPath {
+diff -ru a/src/util.rs b/src/util.rs
+--- a/src/util.rs	2026-10-09 21:50:17
++++ b/src/util.rs	2026-10-09 21:50:17
+@@ -75,7 +75,7 @@
+     }
+ }
+ 
+-#[cfg(not(target_arch = "wasm32"))]
++#[cfg(not(target_family = "wasm"))]
+ /// Takes a function and spawns it to a tokio blocking pool if available
+ pub(crate) async fn maybe_spawn_blocking<F, T>(f: F) -> Result<T>
+ where

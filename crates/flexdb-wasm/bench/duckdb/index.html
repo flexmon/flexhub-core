@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>flexdb-wasm vs DuckDB-WASM</title>
+  <style>
+    body { background: #0b0d14; color: #d6d8e6; font: 13px ui-monospace, Menlo, monospace; margin: 24px; }
+    h1 { font-size: 16px; color: #8fa8ff; margin: 0 0 4px; }
+    h2 { font-size: 13px; color: #8fa8ff; margin: 22px 0 6px; text-transform: uppercase; letter-spacing: 1px; }
+    .sub { color: #6c7090; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { text-align: left; padding: 4px 8px; border-bottom: 1px solid #1d2030; vertical-align: top; }
+    th { color: #6c7090; font-weight: normal; }
+    .n { text-align: right; white-space: nowrap; }
+    .b { font-weight: bold; }
+    .ok { color: #7cff9c; } .warn { color: #ffc060; } .bad { color: #ff7070; }
+    #status { color: #ffc060; }
+  </style>
+</head>
+<body>
+  <h1>flexdb-wasm vs DuckDB-WASM — same flex files, same SQL, same tab</h1>
+  <div class="sub">Single-threaded queries. Query times are medians of 5 after a warm-up and include returning an Arrow table to the main thread.
+    <b>store</b>: flexdb-wasm over FlexStore datasets (main thread) · <b>store·worker</b>: the same in FlexWorkerEngine (needs a cross-origin isolated page) ·
+    <b>no store</b>: flexdb-wasm over a plain Arrow table (registerArrowIpc) · <b>DuckDB</b>: DuckDB-WASM in its worker. <span id="status">starting…</span></div>
+
+  <h2>Engines</h2>
+  <table id="env"><tr><th></th><th>flexdb-wasm</th><th>DuckDB-WASM</th></tr></table>
+
+  <h2>Load time (ms) — fetch excluded (identical bytes for all)</h2>
+  <table id="load"><tr><th>table</th><th class="n">rows</th><th class="n">flex bytes</th><th class="n">store</th><th class="n">store·worker</th><th class="n">no store: flex → Arrow → register</th><th class="n">DuckDB A: flex → Arrow → insert</th><th class="n">DuckDB B: from Parquet</th></tr></table>
+
+  <h2>Queries (ms)</h2>
+  <table id="queries"><tr><th>query</th><th class="n">result rows</th><th class="n">store</th><th class="n">store·worker</th><th class="n">no store</th><th class="n">DuckDB</th><th class="n">DuckDB ÷ store</th><th>results vs store</th></tr></table>
+
+  <h2>Streaming dataset (live gfb-streaming windows; per-window entities and dictionaries) — queries (ms)</h2>
+  <table id="squeries"><tr><th>query</th><th class="n">result rows</th><th class="n">store</th><th class="n">store·worker</th><th class="n">no store</th><th class="n">DuckDB</th><th class="n">DuckDB ÷ store</th><th>results vs store</th></tr></table>
+
+  <script type="module" src="./dist/main.js"></script>
+</body>
+</html>

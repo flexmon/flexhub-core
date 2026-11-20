@@ -1,0 +1,108 @@
+# flex-local-demo — HawkEye L2 pipeline: hawkeye_heat (SIMULATION; HAWKEYE-PLAN.md §8–9).
+#
+# The drones only report what their sensors read: lines of sight to heat peaks,
+# from noisy poses. This job finds where the lines of sight of different drones
+# meet — the heat sources — classifies and scores them, and paints them onto the
+# H3 level-12 grid (cell edge ≈ 10.8 m) that Globe Trotter colours as the heat
+# layer.
+#
+#   avro_decode(hawkeye.thermal.readings) -> thermal_triangulate (outputs: cells)
+#     -> window_assign (1 s tumbling, per H3 cell) -> window_flush -> H3F shards
+#
+# thermal_triangulate closes a 1-second slot once readings 2 s past it arrive,
+# and emits one row per H3 cell holding heat in that slot; the window carries
+# each row into its 1-second epoch. Sixty epochs per 1-minute file (written when
+# the minute closes). Only cells with heat are written; the rest of the grid is
+# "no data".
+#
+# The fixes themselves go to Kafka from a second job on the same topic
+# (hawkeye_fixes.yaml): a windowed job only delivers what flows through its window.
+name: hawkeye_heat
+version: 1
+
+auth:
+  username_env: KAFKA_SVC_USER
+  password_secret: KAFKA_SVC_PASSWORD
+  password_env: KAFKA_SVC_PASSWORD
+
+source:
+  type: kafka
+  env: DEV
+  topic_id: hawkeye.thermal.readings
+  topic_name: hawkeye.thermal.readings
+  format: avro
+  consumer_group: hawkeye_heat-cg
+  startup_mode: latest-offset
+  event_watermark: event_ts
+
+stages:
+  - type: thermal_triangulate
+    slot: 1s
+    lateness: 2s
+    outputs: [cells]
+    sensor: { fov_deg: [90, 67.5], pixels: [32, 24] }
+    min_views: 2
+    gate_m: 6
+    h3_resolution: 12
+    # Trains only along the tracks (elsewhere a long hot source reads as fire);
+    # a person near thermal crossover (asphalt about as warm as skin) still fixes
+    # with a tiny heat power — anything detected is real.
+    classes: { train: { zone: rail_corridor }, person: { min_power: 0.5 } }
+    # Fixes that fit no class are mostly merged blobs: worth a reason, below the
+    # 0.5 line the map and queries treat as an anomaly.
+    anomaly: { unclassified_score: 0.3 }
+    zones:
+      path: /etc/flexstream/hawkeye/zones.geojson
+      rules:
+        rail_corridor: { exempt: [train, rooftop] }
+        ocean:         { classes: [person] }
+        lagoon:        { classes: [person] }
+        i5_corridor:   { classes: [vehicle, person, unknown] }   # rule: stationary (from the file)
+
+  # One row per cell per slot already, so last/sum/max are exact.
+  - type: window_assign
+    window:
+      type: tumbling
+      size: 1s
+      timestamp_field: event_ts
+      watermark_tolerance: 2s
+      group_by: [h3_cell_id]
+    aggregations:
+      - { column: delta_t_c,      function: last, output: delta_t_c }
+      - { column: heat_power,     function: sum,  output: heat_power }
+      - { column: signatures,     function: sum,  output: signatures }
+      - { column: views,          function: max,  output: views }
+      - { column: class,          function: last, output: class }
+      - { column: class_id,       function: last, output: class_id }
+      - { column: anomaly,        function: max,  output: anomaly }
+      - { column: anomaly_reason, function: last, output: anomaly_reason }
+      - { column: event_ts,       function: last, output: event_ts }
+  - type: window_flush
+
+output:
+  format: h3f
+  gcs_bucket: /data/flexout/hawkeye_heat/
+  compress: gzip
+  shard_format: shd4
+  merge_partitions: true
+  shard_period: 60s
+  epoch_interval: 1s
+  flush_mode: on_close
+  allowed_lateness: 2s
+  # The cells' geometry: the level-12 grid over the strip (make hawkeye-grid),
+  # relative to where the heat manifest is served.
+  h3f: { grid: ../hawkeye_grid/heat_grid.manifest.json }
+  manifest:
+    live_ttl: "6h"
+    merged_interval: "1h"
+    merged_ttl: "24h"
+  temporal_columns:              # h3_cell_id is the H3F key (uint64); not declared
+    - { name: delta_t_c,      type: float64 }
+    - { name: heat_power,     type: float64 }
+    - { name: signatures,     type: int32 }
+    - { name: views,          type: int32 }
+    - { name: class,          type: string }
+    - { name: class_id,       type: int32 }
+    - { name: anomaly,        type: float64 }
+    - { name: anomaly_reason, type: string }
+    - { name: event_ts,       type: int64 }

@@ -1,0 +1,28 @@
+[package]
+name = "flex-rca"
+version.workspace = true
+edition.workspace = true
+description = "Shared Bayesian RCA Engine and CMDB Topology for Flex ecosystem"
+authors = ["Flex Ecosystem Contributors"]
+
+[features]
+integration-tests = []
+
+[dependencies]
+object_store = { version = "0.11", features = ["gcp"] }
+serde        = { workspace = true, features = ["derive"] }
+serde_json   = { workspace = true }
+serde_yaml   = { workspace = true }
+ahash        = "0.8"
+reqwest      = { workspace = true, features = ["json", "rustls-tls-native-roots"] }
+gcp_auth     = { workspace = true }
+urlencoding  = { workspace = true }
+tracing      = { workspace = true }
+anyhow       = { workspace = true }
+tokio        = { workspace = true, features = ["full"] }
+url          = "2"
+bytes        = { workspace = true }
+
+[lib]
+name = "flex_rca"
+path = "src/lib.rs"

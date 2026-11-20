@@ -1,0 +1,70 @@
+# flex-local-demo — HawkEye L2 pipeline: hawkeye_fixes (SIMULATION; HAWKEYE-PLAN.md §8–9).
+#
+# The same triangulation as hawkeye_heat, emitting the fixes — one record per
+# located heat source per second, with its error ellipse, class and anomaly
+# score — to Kafka (hawkeye.thermal.fixes) for tracking and scoring against the
+# simulator's ground truth (scripts/hawkeye/score.py).
+#
+#   avro_decode(hawkeye.thermal.readings) -> thermal_triangulate (outputs: fixes)
+#     -> type_cast -> Kafka loopback
+#
+# Confirmed fixes only (min_views: 3): two-view fixes include chance crossings.
+# No files: the output block has no bucket.
+name: hawkeye_fixes
+version: 1
+
+auth:
+  username_env: KAFKA_SVC_USER
+  password_secret: KAFKA_SVC_PASSWORD
+  password_env: KAFKA_SVC_PASSWORD
+
+source:
+  type: kafka
+  env: DEV
+  topic_id: hawkeye.thermal.readings
+  topic_name: hawkeye.thermal.readings
+  format: avro
+  consumer_group: hawkeye_fixes-cg
+  startup_mode: latest-offset
+  event_watermark: event_ts
+
+stages:
+  - type: thermal_triangulate
+    slot: 1s
+    lateness: 2s
+    outputs: [fixes]
+    sensor: { fov_deg: [90, 67.5], pixels: [32, 24] }
+    min_views: 3
+    gate_m: 6
+    h3_resolution: 12
+    # Trains only along the tracks (elsewhere a long hot source reads as fire);
+    # a person near thermal crossover (asphalt about as warm as skin) still fixes
+    # with a tiny heat power — anything detected is real.
+    classes: { train: { zone: rail_corridor }, person: { min_power: 0.5 } }
+    # Fixes that fit no class are mostly merged blobs: worth a reason, below the
+    # 0.5 line the map and queries treat as an anomaly.
+    anomaly: { unclassified_score: 0.3 }
+    zones:
+      path: /etc/flexstream/hawkeye/zones.geojson
+      rules:
+        rail_corridor: { exempt: [train, rooftop] }
+        ocean:         { classes: [person] }
+        lagoon:        { classes: [person] }
+        i5_corridor:   { classes: [vehicle, person, unknown] }
+
+  # The Kafka encoder has no unsigned 64-bit type: carry the H3 index as a long.
+  - type: type_cast
+    casts:
+      - { column: h3_cell_id, type: i64 }
+
+loopback:
+  - env: DEV
+    topic_id: hawkeye.thermal.fixes
+    topic_name: hawkeye.thermal.fixes        # -> subject "hawkeye.thermal.fixes-value"
+    format: avro
+    avro_schema_path: /etc/flexstream/schemas/hawkeye_thermal_fix.avsc
+    compression: lz4
+    buffer_memory_bytes: 67108864
+
+output:
+  format: gfb                                # unused: no bucket, no files

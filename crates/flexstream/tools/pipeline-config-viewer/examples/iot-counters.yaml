@@ -1,0 +1,75 @@
+# flex-local-demo — Level 1 (L1) pipeline.
+#
+# An L1 job keeps the FULL FIDELITY of the produced stream: it flattens the nested
+# Avro schema into a flat, wide table and computes stateful delta fields — it does
+# NOT aggregate. There is no window stage; the sink writes flex-format shards on a
+# wall-clock cadence set by `shard_period` (60s => one shard per minute).
+#
+#   avro_decode(source) -> column_select (flatten/select) -> lag (delta) -> MFB
+#
+# Kafka connection comes from env (EnvKafkaAuthProvider):
+#   KAFKA_BOOTSTRAP_SERVERS, KAFKA_SECURITY_PROTOCOL=PLAINTEXT, KAFKA_SCHEMA_REGISTRY_URL
+name: iot-counters
+version: 1
+
+# Required by the config schema. For the local PLAINTEXT demo the resolved
+# username/password are unused (EnvKafkaAuthProvider connects via KAFKA_* env
+# vars), but resolution must still succeed — the named env vars are set to dummy
+# values in docker-compose.yml.
+auth:
+  username_env: KAFKA_SVC_USER
+  password_secret: KAFKA_SVC_PASSWORD
+  password_env: KAFKA_SVC_PASSWORD
+
+source:
+  type: kafka
+  env: DEV
+  topic_id: iot.telemetry        # topic to subscribe
+  topic_name: iot.telemetry      # -> schema subject "iot.telemetry-value"
+  format: avro
+  consumer_group: iot-counters-cg
+  startup_mode: earliest-offset
+  event_watermark: event_ts
+
+stages:
+  # Flatten: keep the wide set of scalar columns from the decoded Avro envelope
+  # (drops only the nested sensors[] array). This is the "big wide table".
+  # target_table names the output table (else it defaults to "default").
+  - type: column_select
+    target_table: iot-counters
+    columns: [device_id, site_id, line_id, lat, lng, firmware, event_ts, temperature, signal]
+
+  # STATEFUL delta: per-device lag turns the cumulative `signal` counter (which
+  # resets to 0) into an aggregatable per-record `signal_delta`. floor_at_zero
+  # keeps a reset from producing a negative delta. Output is Int64.
+  - type: lag
+    key: [device_id]
+    floor_at_zero: true
+    state_ttl: 120
+    columns:
+      - { source: signal, output: signal_delta }
+
+output:
+  format: mfb
+  gcs_bucket: /data/flexout/iot_counters/    # non-gs:// path => local filesystem
+  compress: gzip
+  merge_partitions: true
+  shard_period: 60s                          # sink cadence: one shard per minute
+  epoch_interval: 60s                         # 1-minute epochs -> one shard file/minute
+  flush_mode: on_close
+  allowed_lateness: 60s
+  manifest:
+    live_ttl: "2h"
+    merged_interval: "1h"
+    merged_ttl: "24h"
+  static_columns: []
+  temporal_columns:
+    - { name: device_id,    type: enum32 }
+    - { name: site_id,      type: enum32 }
+    - { name: line_id,      type: enum32 }
+    - { name: firmware,     type: enum32 }
+    - { name: lat,          type: float64 }
+    - { name: lng,          type: float64 }
+    - { name: temperature,  type: float64 }
+    - { name: signal,       type: int64 }
+    - { name: signal_delta, type: int64 }

@@ -1,0 +1,24 @@
+config:
+  gcs_base_path: "gs://my-bucket/data"
+  environment: "test"
+
+templates:
+  - name: dimension_table_current
+    path: "views/dimension_current.sql"
+    description: "Current state view with deduplication"
+    variables:
+      table_name: "{{resource_type}}"
+
+resource_types:
+  - device
+  - gateway
+  - region
+
+datasets: []
+
+views: []
+
+view_templates:
+  - pattern: "{{resource_type}}"
+    template: dimension_table_current
+    for_each: resource_types

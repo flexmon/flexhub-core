@@ -1,0 +1,48 @@
+[package]
+name = "flex-format"
+version.workspace = true
+edition.workspace = true
+description = "Shared *Flex binary format encoders and decoders (H3F, GFB, MFB) — single source of truth for all format code"
+
+[dependencies]
+arrow       = { workspace = true, features = ["ipc"] }
+byteorder   = { workspace = true }
+bytes       = { workspace = true }
+half        = "2.7.1"
+flate2      = { workspace = true }
+serde       = { workspace = true, features = ["derive"] }
+tracing     = { workspace = true }
+anyhow      = { workspace = true }
+base64      = { workspace = true }
+async-trait = { workspace = true }
+futures     = { workspace = true }
+serde_json  = { workspace = true }
+arrow-data  = "54"
+# SHD4 codecs. `codec-c` (default) uses the C reference LZ4 and ZSTD; without it the
+# pure-Rust codecs are used (targets without a C toolchain, e.g. wasm32: much slower
+# ZSTD decode, LZ4-only encode).
+lz4         = { version = "1.28", optional = true }
+zstd        = { version = "0.13", default-features = false, optional = true }
+lz4_flex    = { version = "0.11", default-features = false, features = ["std", "safe-encode"] }
+ruzstd      = { version = "0.8", default-features = false, features = ["std"] }
+
+[features]
+default = ["codec-c"]
+codec-c = ["dep:lz4", "dep:zstd"]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full"] }
+# Exact float parsing, so conformance expected.json compares bit-for-bit.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+
+[[bin]]
+name = "test_arrow"
+path = "src/bin/test_arrow.rs"
+
+[[bin]]
+name = "test_cast"
+path = "src/bin_test_cast.rs"
+
+[[bin]]
+name = "shd4_convert"
+path = "src/bin/shd4_convert.rs"

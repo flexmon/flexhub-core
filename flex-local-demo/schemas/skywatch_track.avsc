@@ -1,0 +1,28 @@
+{
+  "type": "record",
+  "name": "Track",
+  "namespace": "com.flex.demo.skywatch",
+  "doc": "Skywatch (SIMULATED) located threat, topic skywatch.tracks: one record per track per 1-second slot, written by the skywatch_locate FlexStream job (acoustic_locate, outputs: [tracks]). Field names match the stage's output columns; the loopback encoder maps them by name. A track that stops being shown gets one last record with state dropped (state_id 0).",
+  "fields": [
+    { "name": "event_ts",         "type": "long",   "doc": "Slot start, real epoch seconds." },
+    { "name": "sim_ts",           "type": "double", "doc": "Time of the position, simulated seconds since the scenario epoch (the detections' arrival clock)." },
+    { "name": "track_id",         "type": "string" },
+    { "name": "lat",              "type": "double" },
+    { "name": "lon",              "type": "double" },
+    { "name": "alt_m",            "type": "double", "doc": "Estimated height above the ground." },
+    { "name": "sigma_m",          "type": "double", "doc": "Horizontal 1-sigma position uncertainty." },
+    { "name": "speed_kmh",        "type": "double" },
+    { "name": "heading_deg",      "type": "double", "doc": "Degrees clockwise from north." },
+    { "name": "class",            "type": "string", "doc": "drone | decoy | missile." },
+    { "name": "class_id",         "type": "int",    "doc": "1 drone, 2 decoy, 3 missile." },
+    { "name": "state",            "type": "string", "doc": "tentative | tracking | coasting | dropped." },
+    { "name": "state_id",         "type": "int",    "doc": "class_id while tracking, 4 coasting, 5 tentative, 0 dropped." },
+    { "name": "sensors",          "type": "int",    "doc": "Sensors of its last fix." },
+    { "name": "fixes",            "type": "int",    "doc": "Fixes so far." },
+    { "name": "age_s",            "type": "double", "doc": "Simulated seconds since its last fix." },
+    { "name": "f0_hz",            "type": "double", "doc": "Source frequency with the Doppler shift removed (NaN until known)." },
+    { "name": "predicted_target", "type": "string", "doc": "The defended city it is heading for (empty if none in its heading cone)." },
+    { "name": "eta_s",            "type": "double", "doc": "Simulated seconds to reach it (NaN if none)." },
+    { "name": "track_hue",        "type": "int",    "doc": "Stable colour index 1..12 (shared with its contacts)." }
+  ]
+}

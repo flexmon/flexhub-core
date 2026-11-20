@@ -1,0 +1,17 @@
+{
+  "type": "record",
+  "name": "Contact",
+  "namespace": "com.flex.demo.skywatch",
+  "doc": "Skywatch (SIMULATED) sensor locating a track, topic skywatch.contacts: one record per sensor per 1-second slot while one of its detections locates a track, written by the skywatch_locate FlexStream job (acoustic_locate, outputs: [contacts]); one record with track_hue 0 when it stops, so the halo clears.",
+  "fields": [
+    { "name": "event_ts",  "type": "long",   "doc": "Slot start, real epoch seconds." },
+    { "name": "sensor_id", "type": "string" },
+    { "name": "lat",       "type": "double", "doc": "The sensor's position." },
+    { "name": "lon",       "type": "double" },
+    { "name": "track_id",  "type": "string", "doc": "The track it located (empty when released)." },
+    { "name": "track_hue", "type": "int",    "doc": "The track's colour index 1..12; 0 when released." },
+    { "name": "class_id",  "type": "int",    "doc": "The track's class (0 when released)." },
+    { "name": "level_db",  "type": "double", "doc": "Received level of the detection (NaN when released)." },
+    { "name": "snr_db",    "type": "double" }
+  ]
+}

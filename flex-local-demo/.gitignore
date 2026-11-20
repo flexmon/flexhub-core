@@ -1,0 +1,33 @@
+# Shared flex-format output written by flexstream, read by flexdb/pyflex
+data/flexout/*
+!data/flexout/.gitkeep
+
+# flexlog columnar output (optional profile)
+data/logs/
+
+# UI site FlexDB serves, assembled by scripts/build-ui.sh.
+#
+# The Globe Trotter SPA is committed once, prebuilt, as dist/globe-trotter.html
+# (make spa rebuilds it); build-ui.sh copies it here.  One Blue Marble texture
+# (January — the globe configs pin basemap.texture to it) is committed so the
+# demo works on a plain repo clone — no Globe Trotter source checkout, no Node,
+# no network fetch needed at demo time.  Any other texture is ignored.
+#
+# Everything else in ui/site/ is copied from in-repo sources (the pages, the
+# SPA) or generated from data: the globe configs (globe.yaml, hawkeye.yaml,
+# skywatch.yaml, which carry the Google Maps key when .env.local has one),
+# shards/, and Skywatch's static layers (make skywatch-world).
+ui/site/*.html
+ui/site/*.version
+ui/site/*.yaml
+ui/site/skywatch/
+data/skywatch-cache/
+ui/site/shards/
+ui/site/textures/*
+!ui/site/textures/world.200401.3x21600x10800_january.jpg
+
+# Rust build artifacts (producer)
+producer/target/
+
+# Local env overrides
+.env.local

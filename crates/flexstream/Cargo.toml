@@ -1,0 +1,157 @@
+[package]
+name = "flexstream"
+version.workspace = true
+edition.workspace = true
+description = "FlexStream — Purpose-built stateful Kafka-to-*Flex processing engine"
+authors = ["FlexStream Contributors"]
+
+[features]
+integration-tests = []
+
+[dependencies]
+# ─── Kafka ───
+# `curl` deliberately omitted — see the note in crates/flexstream-kafka-client.
+# Cargo unifies features across the graph, so leaving it here would reinstate
+# libcurl for every crate in the workspace.
+rdkafka = { version = "0.36", features = ["ssl", "sasl", "tokio", "cmake-build"] }
+
+# ─── Arrow + Avro ───
+arrow       = { workspace = true, features = ["ffi", "prettyprint", "json", "ipc"] }
+arrow-array = "54"
+arrow-schema = "54"
+arrow-cast  = { version = "54", features = ["prettyprint"] }
+arrow-json  = "54"
+apache-avro = "0.17"
+
+# ─── JSON (fast path for statpush pattern) ───
+simd-json  = "0.14"
+serde_json = { workspace = true }
+
+# ─── GCS ───
+object_store = { version = "0.11", features = ["gcp"] }
+
+# ─── Config ───
+serde      = { workspace = true, features = ["derive"] }
+serde_yaml = { workspace = true }
+
+# ─── Async ───
+tokio   = { workspace = true, features = ["full"] }
+futures = { workspace = true }
+
+# ─── High-Performance Data Structures ───
+ahash       = { workspace = true }
+smallvec    = "1"
+hashbrown   = { version = "0.15", features = ["raw-entry"] }
+
+# ─── HTTP (JWT fetch, health endpoints) ───
+reqwest = { workspace = true, features = ["json", "rustls-tls"] }
+axum    = "0.7"
+
+# ─── GCP Auth + Secrets ───
+gcp_auth = { workspace = true }
+
+# ─── Compression ───
+flate2 = { workspace = true }
+
+# ─── Metrics ───
+# default-features = false drops the `protobuf` feature, which pulls in
+# protobuf 2.28.0 (RUSTSEC-2024-0437, DoS). We only ever encode with
+# TextEncoder — the protobuf exposition format and pushgateway are unused.
+prometheus = { version = "0.13", default-features = false }
+
+# ─── CLI ───
+clap = { workspace = true }
+
+# ─── Logging ───
+tracing            = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+tracing-appender   = "0.2"
+
+# ─── Shared Flex format library (encode + decode) ───
+flex-format  = { path = "../flex-format" }
+
+# ─── Kafka client (vendor-neutral) ───
+flexstream-kafka-client = { path = "../flexstream-kafka-client" }
+
+
+# ─── Shared RCA engine (Bayesian correlator, topology graph) ───
+flex-rca = { path = "../flex-rca" }
+
+# ─── BigQuery Storage Write API ───
+gcp-bigquery-client = "0.28"
+prost-types         = "0.14"
+
+# ─── Allocator ───
+tikv-jemallocator = "0.6"
+
+# ─── Utils ───
+anyhow      = { workspace = true }
+thiserror   = { workspace = true }
+async-trait = { workspace = true }
+base64      = { workspace = true }
+chrono      = { workspace = true }
+url         = { workspace = true }
+half        = { workspace = true }
+dashmap     = "6"
+bytes       = { workspace = true }
+rand        = "0.8"
+
+# ─── H3 spatial indexing (pure Rust, no C bindings) ───
+h3o = "0.6"
+
+# ─── FF3-1 format-preserving encryption (AES block cipher primitive) ───
+aes = "0.8"
+
+[lib]
+name = "flexstream"
+path = "src/lib.rs"
+
+[[bin]]
+name = "flexstream"
+path = "src/main.rs"
+
+[[bin]]
+name = "gen-statpush"
+path = "src/bin/gen_statpush.rs"
+
+[[bin]]
+name = "test-statpush-pipeline"
+path = "src/bin/test_statpush_pipeline.rs"
+
+[[bin]]
+name = "inspect-pipeline"
+path = "src/bin/inspect_pipeline.rs"
+
+[[bin]]
+name = "flex-merge"
+path = "src/bin/flex_merge.rs"
+
+[[bin]]
+name = "kafka-inspect"
+path = "src/bin/kafka_inspect.rs"
+
+[[bin]]
+name = "kafka-sample"
+path = "src/bin/kafka_sample.rs"
+
+[[bin]]
+name = "kafka-schema-verify"
+path = "src/bin/kafka_schema_verify.rs"
+
+[[bin]]
+name = "schema-diff"
+path = "src/bin/schema_diff.rs"
+
+[[bin]]
+name = "inspect-shard"
+path = "src/bin/inspect-shard.rs"
+
+[[bin]]
+name = "dump-rows"
+path = "src/bin/dump-rows.rs"
+
+[dev-dependencies]
+tempfile = "3"
+# Reads FlexStream-written shards and manifests back through FlexDB (DGF streaming tests).
+flexdb = { path = "../flexdb" }
+datafusion = { version = "46", default-features = false }

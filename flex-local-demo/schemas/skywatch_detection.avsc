@@ -1,0 +1,19 @@
+{
+  "type": "record",
+  "name": "AcousticDetection",
+  "namespace": "com.flex.demo.skywatch",
+  "doc": "Skywatch (SIMULATED) acoustic detection, topic skywatch.sensor.detections: one record per sensor per sound event it heard, key = sensor_id. A sensor reports when it heard a reference feature of a sound (its GNSS-disciplined clock), how loud it was and its dominant frequency, and what its on-board classifier thinks it is — never where the source is: locating it from several sensors' arrival times (TDOA) is the fusion's work. Time is simulated: arrival_ms runs at the scenario's time compression (e.g. 10 simulated seconds per real second); event_ts is the real second the detection was published in. Sound travels at 343 m/s, so a sensor hears a source seconds after it emitted the sound.",
+  "fields": [
+    { "name": "sensor_id",     "type": "string" },
+    { "name": "event_ts",      "type": "long",   "doc": "Real epoch seconds when the detection was published." },
+    { "name": "arrival_ms",    "type": "long",   "doc": "Simulated milliseconds since the scenario epoch when the sound reached the sensor, by the sensor's clock (GNSS-disciplined: about 1 ms jitter; a sensor that has lost GNSS drifts)." },
+    { "name": "lat",           "type": "double", "doc": "The sensor's position (surveyed at installation)." },
+    { "name": "lon",           "type": "double" },
+    { "name": "level_db",      "type": "float",  "doc": "Received level, dB(A)." },
+    { "name": "snr_db",        "type": "float",  "doc": "Level over the sensor's noise floor after its narrowband processing gain, dB." },
+    { "name": "freq_hz",       "type": "float",  "doc": "Dominant frequency (Doppler-shifted for a moving source)." },
+    { "name": "class_drone",   "type": "float",  "doc": "On-board classifier: probability the sound is a propeller drone (two-stroke engine)." },
+    { "name": "class_missile", "type": "float",  "doc": "Probability it is a jet (cruise missile)." },
+    { "name": "class_other",   "type": "float",  "doc": "Probability it is something else (traffic, generators, thunder)." }
+  ]
+}

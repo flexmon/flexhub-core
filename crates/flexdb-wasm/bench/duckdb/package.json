@@ -1,0 +1,17 @@
+{
+  "name": "flexdb-wasm-duckdb-bench",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "esbuild src/main.js --bundle --format=esm --outfile=dist/main.js '--external:/pkg/*' '--external:/pkg-threads/*'",
+    "bench": "node run.mjs",
+    "bench:streaming-data": "./fetch-streaming-sample.sh"
+  },
+  "dependencies": {
+    "@duckdb/duckdb-wasm": "^1.32.0",
+    "esbuild": "^0.28.2"
+  },
+  "devDependencies": {
+    "puppeteer-core": "^23.11.1"
+  }
+}

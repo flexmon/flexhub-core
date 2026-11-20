@@ -1,0 +1,7 @@
+name: test-invalid
+version: 1
+
+this is invalid yaml: [unclosed bracket
+
+source:
+  type: kafka

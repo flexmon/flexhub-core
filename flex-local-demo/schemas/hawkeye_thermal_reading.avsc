@@ -1,0 +1,22 @@
+{
+  "type": "record",
+  "name": "ThermalReading",
+  "namespace": "com.flex.demo.hawkeye",
+  "doc": "HawkEye (SIMULATED) thermal sensor reading, topic hawkeye.thermal.readings: one record per surveying drone per second, key = drone_id. The drone's reported pose (navigation solution, with GNSS and attitude noise) and the heat peaks its sensor detected — no target ids, no target positions. Sensor: 32 x 24 thermopile, 2.8125 deg pixels (90 x 67.5 deg field of view, the long side across the drone), fixed to the airframe looking straight down. A peak's line of sight in the body frame (x nose, y starboard, z down) is (sin n cos a, sin n sin a, cos n) for a = peak_az_deg, n = peak_off_nadir_deg; rotate it to north-east-down by the attitude (heading, pitch, roll; aerospace z-y-x order). The four peak_* arrays are parallel (same length, up to 16, strongest first).",
+  "fields": [
+    { "name": "drone_id",           "type": "string" },
+    { "name": "event_ts",           "type": "long",  "doc": "Epoch seconds." },
+    { "name": "lat",                "type": "double" },
+    { "name": "lon",                "type": "double" },
+    { "name": "alt_m",              "type": "float", "doc": "Height above the ground, metres." },
+    { "name": "heading_deg",        "type": "float", "doc": "Yaw, degrees clockwise from north." },
+    { "name": "pitch_deg",          "type": "float", "doc": "Nose up positive." },
+    { "name": "roll_deg",           "type": "float", "doc": "Right wing down positive." },
+    { "name": "scenario_hour",      "type": "float", "doc": "Simulated local time of day, hours 0..24." },
+    { "name": "sun_elev_deg",       "type": "float", "doc": "Simulated sun elevation; below -6 is night." },
+    { "name": "peak_az_deg",        "type": { "type": "array", "items": "float" }, "doc": "Azimuth of the peak's line of sight in the sensor plane, degrees clockwise from the drone's nose." },
+    { "name": "peak_off_nadir_deg", "type": { "type": "array", "items": "float" }, "doc": "Angle of the line of sight from straight down (sub-pixel centroid)." },
+    { "name": "peak_intensity_c",   "type": { "type": "array", "items": "float" }, "doc": "Apparent contrast over the local background, deg C (negative = colder than its surroundings)." },
+    { "name": "peak_width_px",      "type": { "type": "array", "items": "float" }, "doc": "Blob width, pixels." }
+  ]
+}

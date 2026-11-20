@@ -1,0 +1,38 @@
+node_modules/
+dist/
+target/
+target_check/
+public/data/
+scripts/vs3/
+.env
+.env.*
+.DS_Store
+*.log
+.gemini/
+tmp/
+scratch/
+
+# ── ML / Inference Cache ──
+.fastembed_cache/
+
+# ── Rust Scratch Binaries ──
+test_align
+test_align_bin
+
+# ── Python / RCA Agent ──
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+venv/
+.venv/
+
+# ── Data Extracts ──
+topology_extract/
+
+# ── IDEs ──
+.vscode/
+.idea/
+*.swp

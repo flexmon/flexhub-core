@@ -1,0 +1,52 @@
+# Default build context filter, used when a build does not ship its own
+# <dockerfile>.dockerignore. Every image in this repo builds with the REPO ROOT
+# as its context, so this file (and only this file) is what Docker consults
+# unless a sibling `<Dockerfile>.dockerignore` exists.
+#
+# Historical note: crates/*/ used to carry their own `.dockerignore` files.
+# Docker never read them — a `.dockerignore` is only honoured at the context
+# root — so 711 MB of demo shard data was uploaded to the daemon on every
+# flexstream and flexlog build. Those files are gone; each Dockerfile now has a
+# `<Dockerfile>.dockerignore` beside it, which BuildKit *does* honour.
+
+# ── Compiled artifacts ──
+# CI `test-*` jobs run `docker run -v "$PWD:/workspace"` and write multi-GB
+# artifacts into $PWD/target/. Uploading that tree makes BuildKit fail with
+# "cache key not found".
+target/
+**/target/
+**/*.rlib
+**/*.rmeta
+
+# ── Generated demo data (711 MB) ──
+# flexstream writes shards here when the local demo runs. Pure output; no image
+# needs it.
+flex-local-demo/data/
+
+# ── VCS / editor / tooling ──
+**/.git/
+**/.gitignore
+**/.gitattributes
+**/.github/
+**/.idea/
+**/.vscode/
+**/.claude/
+**/.agents/
+*.code-workspace
+
+# ── Docs and prose (not needed to compile anything) ──
+docs/
+**/docs/
+**/*.md
+
+# ── Python scratch ──
+**/__pycache__/
+**/*.pyc
+**/.venv/
+**/.pytest_cache/
+
+# ── Local scratch that has leaked into crate dirs before ──
+**/.fastembed_cache/
+**/tmp/
+**/scratch/
+**/*.log

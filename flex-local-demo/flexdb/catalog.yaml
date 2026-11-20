@@ -1,0 +1,50 @@
+# flex-local-demo — flexdb catalog.
+# Serves the flex-format datasets flexstream writes to the shared volume as SQL
+# tables. flexdb finds each dataset via the *.manifest.json in its directory.
+#   l1_iot — GFB: full-fidelity L1, one row per sensor per 10-second epoch;
+#            geometry = the sensor's position (longitude / latitude / altitude, feet)
+#   l2_iot — MFB: 5-minute sliding windows per storm band and sensor model
+datasets:
+  - name: l1_iot
+    path: /data/flexout/l1_iot
+    format: gfb
+  - name: l2_iot
+    path: /data/flexout/l2_iot
+    format: mfb
+  # HawkEye (SIMULATION; HAWKEYE-PLAN.md): the drone swarm, 1 s epochs, and the
+  # triangulated heat on the H3 level-12 grid, 1 s epochs.
+  - name: hawkeye_drones
+    path: /data/flexout/hawkeye_drones
+    format: gfb
+  - name: hawkeye_heat
+    path: /data/flexout/hawkeye_heat
+    format: h3f
+
+  # Skywatch (SIMULATION; SKYWATCH-PLAN.md): the located threats, the sensors
+  # locating them and the simulator's truth, 1 s epochs.
+  - name: skywatch_tracks
+    path: /data/flexout/skywatch_tracks
+    format: gfb
+  - name: skywatch_contacts
+    path: /data/flexout/skywatch_contacts
+    format: gfb
+  - name: skywatch_truth
+    path: /data/flexout/skywatch_truth
+    format: gfb
+
+views:
+  # The storm's eye, minute by minute over the last hour, located from the sensors
+  # stationed inside it: their mean position, the lowest pressure they measure
+  # and the storm's category. Time-scoped so it targets recent epochs instead of
+  # scanning the full history.
+  - name: eye_track
+    sql: |
+      SELECT date_bin(INTERVAL '1 minute', _epoch_start, TIMESTAMP '1970-01-01') AS minute,
+             AVG(CAST(latitude AS DOUBLE))  AS eye_lat,
+             AVG(CAST(longitude AS DOUBLE)) AS eye_lng,
+             MIN(sea_level_pressure_hpa)    AS pressure_min,
+             MAX(storm_category)            AS storm_category
+      FROM l1_iot
+      WHERE _epoch_start >= now() - INTERVAL '1 hour'
+        AND mission_state = 'tracking' AND storm_band = 'eye'
+      GROUP BY minute

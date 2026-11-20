@@ -1,0 +1,112 @@
+[package]
+name = "flexdb"
+version.workspace = true
+edition.workspace = true
+description = "Native Rust SQL query engine for *Flex binary formats (H3F, GFB, MFB)"
+
+[[bin]]
+name = "flexdb"
+path = "src/main.rs"
+required-features = ["server"]
+
+# Offline boundary loader. Declared rather than left to auto-discovery so it is
+# findable next to the server; it runs once per boundary revision, not per deploy.
+[[bin]]
+name = "region_loader"
+path = "src/bin/region_loader.rs"
+required-features = ["server"]
+
+# Dev tools that use the server's storage and runtime.
+[[bin]]
+name = "test_list"
+path = "src/bin/test_list.rs"
+required-features = ["server"]
+
+[[bin]]
+name = "test_list_store"
+path = "src/bin/test_list_store.rs"
+required-features = ["server"]
+
+[[bin]]
+name = "generate_test_data"
+path = "src/bin/generate_test_data.rs"
+required-features = ["server"]
+
+[features]
+default = ["server"]
+# The FlexDB server: HTTP API, storage backends, catalog loading, caches, CLI/REPL.
+# Without it (`default-features = false`) the crate exposes only the engine-agnostic
+# SQL surface — UDFs, table schema mapping, epoch pruning, manifests — which also
+# builds for wasm32, so the browser engine (crates/flexdb-wasm) runs this same code.
+server = [
+    "flex-format/codec-c",
+    "dep:tokio",
+    "dep:axum",
+    "dep:tower-http",
+    "dep:object_store",
+    "dep:reqwest",
+    "dep:moka",
+    "dep:tracing-subscriber",
+    "dep:clap",
+    "dep:rustyline",
+    "datafusion/default",
+]
+integration-tests = []
+
+[dependencies]
+# C codecs for SHD4 come with `server`; the wasm build (no server) uses flex-format's pure-Rust ones.
+flex-format        = { path = "../flex-format", default-features = false }
+# Not `workspace = true`: workspace dependencies cannot turn default features off,
+# and DataFusion's defaults (compression, parquet, recursive_protection) do not build
+# for wasm32. `server` re-enables them. Keep the version in step with the workspace.
+datafusion         = { version = "46", default-features = false, features = [
+    "nested_expressions",
+    "datetime_expressions",
+    "encoding_expressions",
+    "regex_expressions",
+    "string_expressions",
+    "unicode_expressions",
+] }
+arrow              = { workspace = true, features = ["ipc"] }
+dashmap            = "6.1"
+half               = "2.7"
+tokio              = { workspace = true, features = ["full"], optional = true }
+async-trait        = { workspace = true }
+futures            = { workspace = true }
+axum               = { version = "0.8", features = ["json"], optional = true }
+tower-http         = { version = "0.6", features = ["cors", "fs"], optional = true }
+serde              = { workspace = true, features = ["derive"] }
+serde_json         = { workspace = true }
+serde_yaml         = { workspace = true }
+regex              = { workspace = true }
+# The `geo` feature is what exposes h3o::geom — the polygon tiler behind the
+# polygon UDFs — and the CellIndex -> geo::Polygon conversion behind
+# h3_boundary_wkt. Without it h3o is cell arithmetic only.
+h3o                = { version = "0.7", features = ["geo"] }
+geo                = "0.29"
+# Boundary literals. Both default-enable their `geo-types` feature, which is what
+# provides the conversions to geo's types; geo 0.29 and both of these resolve to
+# the same geo-types 0.7.x, so there is one set of geometry types in the graph.
+wkt                = "0.14"
+geojson            = "0.24"
+object_store       = { version = "0.13", features = ["gcp"], optional = true }
+flate2             = { workspace = true }
+bytes              = { workspace = true }
+byteorder          = { workspace = true }
+reqwest            = { workspace = true, features = ["json"], optional = true }
+urlencoding        = { workspace = true }
+moka               = { version = "0.12", features = ["future"], optional = true }
+tracing            = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"], optional = true }
+anyhow             = { workspace = true }
+chrono             = "0.4"
+clap               = { version = "4", features = ["derive"], optional = true }
+rustyline          = { version = "15", optional = true }
+base64             = { workspace = true }
+
+[dev-dependencies]
+# Unit tests use #[tokio::test] in modules that build without `server`.
+tokio      = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tempfile   = "3"
+bytemuck   = "1"
+once_cell  = "1"

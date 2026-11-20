@@ -1,0 +1,25 @@
+# Build context for crates/flexstream/Dockerfile. BuildKit reads this INSTEAD of
+# the repo-root .dockerignore. Paths are relative to the CONTEXT ROOT (the repo
+# root), not to this file.
+#
+# This replaces crates/flexstream/.dockerignore, which Docker never read: a
+# plain .dockerignore is only honoured at the context root, and every build here
+# uses the repo root as context. The practical effect was that
+# flex-local-demo/data/ (711 MB) was uploaded to the daemon on every build.
+*
+!Cargo.toml
+!Cargo.lock
+!crates/
+
+# Re-exclude the bulk that lives inside crates/.
+**/target/
+**/docs/
+**/tests/
+**/testdata/
+**/.agents/
+**/.claude/
+**/.git/
+**/__pycache__/
+**/.fastembed_cache/
+**/*.md
+**/*.log

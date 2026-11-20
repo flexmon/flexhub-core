@@ -1,0 +1,1366 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FlexHub: Vertically Integrated Time Series Big Data Engineering Ecosystem</title>
+    <meta
+      name="description"
+      content="The story of why we built FlexHub: a vertically integrated time-series big data engineering ecosystem designed for massive streaming telemetry, zero-copy Arrow memory, and 55x cheaper compute."
+    />
+    <meta
+      name="keywords"
+      content="FlexHub, FlexStream, flex-format, FlexDB, PyFlex, FlexLog, streaming telemetry, time series, big data, Apache Arrow, DataFusion, zero-copy, Rust, IoT, open source"
+    />
+    <meta name="author" content="Shawn Owston &amp; the FlexHub Core Engineering Team" />
+
+    <!-- Open Graph -->
+    <meta
+      property="og:title"
+      content="FlexHub: Vertically Integrated Time Series Big Data Engineering Ecosystem"
+    />
+    <meta
+      property="og:description"
+      content="From petabytes of daily streaming telemetry to an architecture of elimination: why we built FlexHub and how all the components tie together."
+    />
+    <meta property="og:type" content="article" />
+
+    <!-- Fonts -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Source+Sans+3:ital,wght@0,300;0,400;0,600;0,700;1,400&family=Fira+Code:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+
+    <style>
+      /* ─── Reset & Base ─── */
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+      }
+
+      :root {
+        --navy: #202e39;
+        --grey-sub: #696969;
+        --blue-accent: #006ead;
+        --blue-dark: #003d5c;
+        --bg: #ffffff;
+        --bg-alt: #f5f7fa;
+        --border: #e0e4e8;
+        --teal: #00838f;
+        --teal-light: #4fb3bf;
+        --green: #1a9e5a;
+        --orange: #e07b1a;
+
+        --font-heading: 'Source Sans 3', 'Segoe UI', sans-serif;
+        --font-body: 'Source Sans 3', 'Segoe UI', sans-serif;
+        --font-mono: 'Fira Code', 'SF Mono', 'Courier New', monospace;
+      }
+
+      html {
+        font-size: 16px;
+        scroll-behavior: smooth;
+      }
+
+      body {
+        font-family: var(--font-body);
+        color: var(--navy);
+        background: var(--bg);
+        line-height: 1.65;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      /* ─── Top Bar ─── */
+      .top-bar {
+        background: var(--navy);
+        color: #fff;
+        font-size: 0.75rem;
+        letter-spacing: 0.04em;
+        padding: 0.5rem 2rem;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+      }
+
+      .top-bar a {
+        color: #cbd5e0;
+        text-decoration: none;
+        margin-left: 1.5rem;
+        transition: color 0.2s;
+      }
+
+      .top-bar a:hover {
+        color: #fff;
+      }
+
+      /* ─── Header / Nav ─── */
+      .site-header {
+        background: #fff;
+        border-bottom: 1px solid var(--border);
+        padding: 1rem 2rem;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        position: sticky;
+        top: 0;
+        z-index: 100;
+      }
+
+      .logo-area {
+        display: flex;
+        align-items: center;
+        gap: 0.75rem;
+      }
+
+      .logo-area svg {
+        height: 32px;
+        width: auto;
+      }
+
+      .logo-text {
+        font-family: var(--font-heading);
+        font-size: 1.35rem;
+        font-weight: 800;
+        color: var(--navy);
+        text-decoration: none;
+        letter-spacing: -0.02em;
+      }
+
+      .logo-text span {
+        color: var(--blue-accent);
+      }
+
+      .nav-links {
+        display: flex;
+        gap: 1.5rem;
+      }
+
+      .nav-links a {
+        font-size: 0.9rem;
+        font-weight: 600;
+        color: var(--navy);
+        text-decoration: none;
+        transition: color 0.2s;
+      }
+
+      .nav-links a:hover {
+        color: var(--blue-accent);
+      }
+
+      /* ─── Breadcrumb ─── */
+      .breadcrumb {
+        max-width: 860px;
+        margin: 1.5rem auto 0;
+        padding: 0 1.5rem;
+        font-size: 0.8rem;
+        color: #465967;
+      }
+
+      .breadcrumb a {
+        color: #465967;
+        text-decoration: none;
+      }
+      .breadcrumb a:hover {
+        color: var(--blue-accent);
+      }
+      .breadcrumb .sep {
+        margin: 0 0.4rem;
+      }
+
+      /* ─── Article Container ─── */
+      .article-container {
+        max-width: 860px;
+        margin: 0 auto;
+        padding: 0 1.5rem 4rem;
+      }
+
+      .article-headline {
+        font-family: var(--font-heading);
+        font-size: 2.45rem;
+        font-weight: 800;
+        line-height: 1.2;
+        color: var(--navy);
+        margin-top: 1.25rem;
+        margin-bottom: 0.75rem;
+        letter-spacing: -0.02em;
+      }
+
+      .article-meta {
+        font-size: 0.92rem;
+        color: #465967;
+        margin-bottom: 1.75rem;
+        font-weight: 600;
+      }
+
+      .article-meta span {
+        color: var(--blue-accent);
+      }
+
+      /* ─── Origin Banner ─── */
+      .innovation-banner {
+        background: linear-gradient(135deg, var(--navy) 0%, var(--blue-dark) 100%);
+        border-radius: 12px;
+        padding: 2.25rem 2rem;
+        margin: 1.75rem 0 2rem;
+        color: #fff;
+        display: flex;
+        gap: 1.75rem;
+        align-items: center;
+      }
+
+      .innovation-banner .inn-icon {
+        flex-shrink: 0;
+        width: 72px;
+        height: 72px;
+        border-radius: 16px;
+        background: rgba(255, 255, 255, 0.12);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 2.2rem;
+      }
+
+      .innovation-banner h3 {
+        font-family: var(--font-heading);
+        font-size: 1.25rem;
+        font-weight: 700;
+        margin-bottom: 0.45rem;
+        color: #fff;
+      }
+
+      .innovation-banner p {
+        font-size: 0.96rem;
+        line-height: 1.6;
+        color: rgba(255, 255, 255, 0.9);
+        margin-bottom: 0;
+      }
+
+      .article-subheadline {
+        font-family: var(--font-body);
+        font-size: 1.18rem;
+        font-weight: 500;
+        color: #334454;
+        line-height: 1.65;
+        margin-bottom: 2rem;
+      }
+
+      /* ─── Hero Media Section ─── */
+      .hero-section {
+        border-radius: 12px 12px 0 0;
+        overflow: hidden;
+        background: #091a28;
+        border: 1px solid var(--border);
+        border-bottom: none;
+      }
+
+      .hero-img {
+        display: block;
+        width: 100%;
+        height: auto;
+        max-height: 460px;
+        object-fit: cover;
+      }
+
+      .hero-caption {
+        background: linear-gradient(to right, #003d5c, #006ead);
+        padding: 0.75rem 1.25rem;
+        display: flex;
+        align-items: baseline;
+        gap: 0.75rem;
+        flex-wrap: wrap;
+      }
+
+      .hero-caption-label {
+        color: #fff;
+        font-family: var(--font-heading);
+        font-size: 0.85rem;
+        font-weight: 700;
+        white-space: nowrap;
+      }
+
+      .hero-caption-sub {
+        color: rgba(255, 255, 255, 0.8);
+        font-size: 0.78rem;
+        line-height: 1.4;
+      }
+
+      /* ─── Stat Bar ─── */
+      .stat-bar {
+        background: linear-gradient(90deg, #003d5c 0%, #006ead 50%, #00838f 100%);
+        border-radius: 0 0 12px 12px;
+        padding: 1.25rem 1.5rem;
+        margin-bottom: 2.75rem;
+        display: flex;
+        justify-content: space-around;
+        flex-wrap: wrap;
+        gap: 0.75rem;
+      }
+
+      .stat-item {
+        text-align: center;
+        color: #fff;
+      }
+
+      .stat-number {
+        display: block;
+        font-family: var(--font-heading);
+        font-size: 1.65rem;
+        font-weight: 800;
+        line-height: 1;
+        color: #fff;
+        letter-spacing: -0.02em;
+      }
+
+      .stat-label {
+        display: block;
+        font-size: 0.7rem;
+        font-weight: 600;
+        color: rgba(255, 255, 255, 0.75);
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        margin-top: 0.25rem;
+      }
+
+      .stat-divider {
+        width: 1px;
+        background: rgba(255, 255, 255, 0.2);
+        align-self: stretch;
+      }
+
+      /* ─── Article Body ─── */
+      .article-body p {
+        font-size: 1.03rem;
+        line-height: 1.74;
+        color: var(--navy);
+        margin-bottom: 1.4rem;
+      }
+
+      .article-body a {
+        color: var(--blue-accent);
+        text-decoration: none;
+        border-bottom: 1px solid transparent;
+        transition: border-color 0.2s;
+        font-weight: 600;
+      }
+
+      .article-body a:hover {
+        border-bottom-color: var(--blue-accent);
+      }
+
+      .article-body h2 {
+        font-family: var(--font-heading);
+        font-size: 1.6rem;
+        font-weight: 800;
+        color: var(--navy);
+        margin-top: 2.75rem;
+        margin-bottom: 1rem;
+        line-height: 1.3;
+        letter-spacing: -0.01em;
+      }
+
+      .article-body h3 {
+        font-family: var(--font-heading);
+        font-size: 1.24rem;
+        font-weight: 700;
+        color: var(--navy);
+        margin-top: 2rem;
+        margin-bottom: 0.75rem;
+      }
+
+      /* ─── Callouts ─── */
+      .callout {
+        background: var(--bg-alt);
+        border-left: 4px solid var(--blue-accent);
+        padding: 1.25rem 1.5rem;
+        margin: 1.75rem 0;
+        border-radius: 0 8px 8px 0;
+      }
+
+      .callout p {
+        margin-bottom: 0.5rem;
+        font-size: 0.96rem;
+        line-height: 1.6;
+      }
+
+      .callout p:last-child {
+        margin-bottom: 0;
+      }
+
+      .callout strong {
+        color: var(--blue-accent);
+      }
+
+      .callout--teal {
+        border-left-color: var(--teal);
+        background: #f0f7f8;
+      }
+
+      .callout--teal strong {
+        color: var(--teal);
+      }
+
+      .callout--green {
+        border-left-color: var(--green);
+        background: #f0faf5;
+      }
+
+      .callout--green strong {
+        color: var(--green);
+      }
+
+      /* ─── Flow Diagram ─── */
+      .pipeline-flow {
+        display: flex;
+        align-items: center;
+        gap: 0.35rem;
+        margin: 1.75rem 0 1rem;
+        overflow-x: auto;
+        padding-bottom: 0.5rem;
+      }
+
+      .pipeline-stage {
+        flex: 1;
+        min-width: 120px;
+        text-align: center;
+        padding: 0.85rem 0.6rem;
+        background: var(--bg-alt);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+      }
+
+      .pipeline-stage-icon {
+        font-size: 1.5rem;
+        margin-bottom: 0.3rem;
+      }
+
+      .pipeline-stage-label {
+        font-size: 0.75rem;
+        font-weight: 700;
+        color: var(--navy);
+        line-height: 1.3;
+      }
+
+      .pipeline-stage-sub {
+        font-size: 0.68rem;
+        color: var(--grey-sub);
+        margin-top: 0.2rem;
+        font-family: var(--font-mono);
+      }
+
+      .pipeline-arrow {
+        flex-shrink: 0;
+        width: 24px;
+        text-align: center;
+        font-size: 1.1rem;
+        color: var(--blue-accent);
+        font-weight: 700;
+      }
+
+      .pipeline-stage--highlight {
+        background: linear-gradient(135deg, #003d5c, #006ead);
+        border-color: #006ead;
+      }
+
+      .pipeline-stage--highlight .pipeline-stage-label {
+        color: #fff;
+      }
+      .pipeline-stage--highlight .pipeline-stage-sub {
+        color: rgba(255, 255, 255, 0.8);
+      }
+
+      .pipeline-caption {
+        text-align: center;
+        font-size: 0.75rem;
+        font-weight: 700;
+        color: var(--teal);
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+        margin-bottom: 2rem;
+      }
+
+      /* ─── Code Block ─── */
+      .code-block {
+        background: #0a2540;
+        border-radius: 10px;
+        padding: 1.5rem;
+        margin: 1.75rem 0;
+        overflow-x: auto;
+      }
+
+      .code-block-header {
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+        margin-bottom: 0.75rem;
+      }
+
+      .code-dot {
+        width: 10px;
+        height: 10px;
+        border-radius: 50%;
+      }
+      .code-dot--r { background: #ff5f56; }
+      .code-dot--y { background: #ffbd2e; }
+      .code-dot--g { background: #27c93f; }
+
+      .code-block-label {
+        font-size: 0.75rem;
+        color: #8899aa;
+        margin-left: 0.75rem;
+        font-family: var(--font-mono);
+      }
+
+      .code-block pre {
+        font-family: var(--font-mono);
+        font-size: 0.82rem;
+        color: #e2e8f0;
+        line-height: 1.55;
+        white-space: pre;
+      }
+
+      .code-block .ck { color: #8899aa; }
+      .code-block .cv { color: #7ec8e3; }
+      .code-block .cs { color: #a3e635; }
+      .code-block .cn { color: #f59e42; }
+      .code-block .cc { color: #94a3b8; font-style: italic; }
+
+      /* ─── Component Journey Cards ─── */
+      .journey-grid {
+        display: grid;
+        grid-template-columns: 1fr;
+        gap: 1.25rem;
+        margin: 1.75rem 0 2.25rem;
+      }
+
+      .journey-card {
+        border-radius: 10px;
+        border: 1px solid var(--border);
+        background: #fff;
+        padding: 1.5rem;
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
+        transition: box-shadow 0.2s, transform 0.2s;
+      }
+
+      .journey-card:hover {
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.08);
+        transform: translateY(-2px);
+      }
+
+      .journey-header {
+        display: flex;
+        align-items: center;
+        gap: 0.75rem;
+        margin-bottom: 0.75rem;
+      }
+
+      .journey-num {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 32px;
+        height: 32px;
+        border-radius: 50%;
+        background: var(--blue-accent);
+        color: #fff;
+        font-weight: 700;
+        font-size: 0.9rem;
+        flex-shrink: 0;
+      }
+
+      .journey-title {
+        font-family: var(--font-heading);
+        font-size: 1.15rem;
+        font-weight: 700;
+        color: var(--navy);
+      }
+
+      .journey-title code {
+        font-family: var(--font-mono);
+        color: var(--blue-accent);
+        font-size: 0.95rem;
+      }
+
+      .journey-card p {
+        font-size: 0.95rem;
+        color: #3a4a56;
+        line-height: 1.65;
+        margin-bottom: 0.6rem;
+      }
+
+      .journey-card p:last-child {
+        margin-bottom: 0;
+      }
+
+      /* ─── Visualization Callout ─── */
+      .viz-banner {
+        background: linear-gradient(135deg, #091a28 0%, #003d5c 50%, #006ead 100%);
+        border-radius: 12px;
+        padding: 2rem;
+        margin: 2.25rem 0;
+        color: #fff;
+        display: flex;
+        gap: 1.75rem;
+        align-items: center;
+      }
+
+      .viz-banner .gt-icon {
+        font-size: 2.8rem;
+        flex-shrink: 0;
+      }
+
+      .viz-banner h3 {
+        font-family: var(--font-heading);
+        font-size: 1.25rem;
+        font-weight: 700;
+        color: #fff;
+        margin-bottom: 0.4rem;
+      }
+
+      .viz-banner p {
+        font-size: 0.95rem;
+        line-height: 1.6;
+        color: rgba(255, 255, 255, 0.9);
+        margin-bottom: 0.6rem;
+      }
+
+      .viz-banner a {
+        color: #7ec8e3;
+        font-weight: 700;
+        text-decoration: underline;
+      }
+
+      /* ─── Results Grid ─── */
+      .results-grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 1.25rem;
+        margin: 1.75rem 0 2.25rem;
+      }
+
+      .result-card {
+        border-radius: 10px;
+        border: 1px solid var(--border);
+        background: var(--bg-alt);
+        padding: 1.4rem;
+      }
+
+      .result-metric {
+        font-family: var(--font-heading);
+        font-size: 1.8rem;
+        font-weight: 800;
+        color: var(--blue-accent);
+        line-height: 1;
+        margin-bottom: 0.35rem;
+      }
+
+      .result-label {
+        font-size: 0.9rem;
+        font-weight: 700;
+        color: var(--navy);
+        margin-bottom: 0.5rem;
+      }
+
+      .result-desc {
+        font-size: 0.88rem;
+        color: #475569;
+        line-height: 1.55;
+        margin-bottom: 0;
+      }
+
+      /* ─── CTA Section ─── */
+      .cta-section {
+        text-align: center;
+        padding: 3rem 1.5rem 2rem;
+        margin-top: 2rem;
+        border-top: 1px solid var(--border);
+      }
+
+      .cta-section h2 {
+        font-family: var(--font-heading);
+        font-size: 1.6rem;
+        font-weight: 800;
+        margin-bottom: 0.75rem;
+      }
+
+      .cta-section p {
+        color: var(--grey-sub);
+        margin-bottom: 1.5rem;
+        font-size: 1rem;
+      }
+
+      .cta-buttons {
+        display: flex;
+        gap: 1rem;
+        justify-content: center;
+        flex-wrap: wrap;
+      }
+
+      .cta-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.5rem;
+        padding: 0.75rem 1.5rem;
+        border-radius: 8px;
+        font-family: var(--font-heading);
+        font-weight: 700;
+        font-size: 0.95rem;
+        text-decoration: none;
+        transition: all 0.2s;
+      }
+
+      .cta-btn--primary {
+        background: var(--blue-accent);
+        color: #fff;
+      }
+
+      .cta-btn--primary:hover {
+        background: #005a90;
+      }
+
+      .cta-btn--secondary {
+        background: #fff;
+        color: var(--navy);
+        border: 1px solid var(--border);
+      }
+
+      .cta-btn--secondary:hover {
+        border-color: var(--blue-accent);
+        color: var(--blue-accent);
+      }
+
+      /* ─── Site Footer ─── */
+      .site-footer {
+        background: var(--navy);
+        color: rgba(255, 255, 255, 0.65);
+        padding: 2.25rem 2rem;
+        text-align: center;
+        font-size: 0.82rem;
+      }
+
+      .site-footer a {
+        color: rgba(255, 255, 255, 0.85);
+        text-decoration: none;
+      }
+
+      .site-footer a:hover {
+        color: #fff;
+      }
+
+      /* ─── Responsive ─── */
+      @media (max-width: 768px) {
+        .article-headline { font-size: 1.85rem; }
+        .article-subheadline { font-size: 1.05rem; }
+        .results-grid { grid-template-columns: 1fr; }
+        .innovation-banner, .viz-banner { flex-direction: column; text-align: center; }
+        .stat-bar { gap: 1rem; }
+        .stat-divider { display: none; }
+        .pipeline-flow { gap: 0.2rem; }
+        .pipeline-arrow { width: 16px; font-size: 0.9rem; }
+      }
+
+      @media (max-width: 480px) {
+        .top-bar { display: none; }
+        .stat-number { font-size: 1.3rem; }
+      }
+    </style>
+  </head>
+
+  <body>
+    <!-- ===== Top Bar ===== -->
+    <div class="top-bar">
+      <span>FlexHub — Open-Source Time Series Big Data Engineering</span>
+      <div>
+        <a href="https://github.com/flexhub-core/flexhub-core">GitHub</a>
+        <a href="https://github.com/flexhub-core/flexhub-core/tree/main/docs/architecture">Architecture</a>
+        <a href="https://github.com/flexhub-core/flexhub-core/discussions">Discussions</a>
+        <a href="https://github.com/flexhub-core/flexhub-core/blob/main/LICENSE">Apache 2.0</a>
+      </div>
+    </div>
+
+    <!-- ===== Header ===== -->
+    <header class="site-header">
+      <div class="logo-area">
+        <svg viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <rect x="3" y="3" width="30" height="30" rx="6" fill="#202e39" />
+          <path d="M9 11H27M9 18H21M9 25H16" stroke="#00838f" stroke-width="2.5" stroke-linecap="round" />
+          <circle cx="25" cy="22" r="3.5" fill="#006ead" />
+        </svg>
+        <a href="#" class="logo-text">Flex<span>Hub</span></a>
+      </div>
+      <nav class="nav-links">
+        <a href="https://github.com/flexhub-core/flexhub-core">GitHub</a>
+        <a href="#motivation">Motivation</a>
+        <a href="#journey">The Journey</a>
+        <a href="#visualization">Visualization</a>
+        <a href="#results">Results</a>
+      </nav>
+    </header>
+
+    <!-- ===== Breadcrumb ===== -->
+    <div class="breadcrumb">
+      <a href="https://github.com/flexhub-core/flexhub-core">FlexHub</a>
+      <span class="sep">›</span>
+      <a href="#">Blog</a>
+      <span class="sep">›</span>
+      Introducing FlexHub
+    </div>
+
+    <!-- ===== Article Container ===== -->
+    <article class="article-container">
+      <!-- Title -->
+      <h1 class="article-headline">
+        FlexHub: Vertically Integrated Time Series Big Data Engineering Ecosystem
+      </h1>
+
+      <!-- Meta / Author -->
+      <p class="article-meta">
+        By <span>Shawn Owston</span> and the <span>FlexHub Core Engineering Team</span> · September 2026
+      </p>
+
+      <!-- ===== Project Origin Banner ===== -->
+      <div class="innovation-banner" id="motivation">
+        <div class="inn-icon">🌐</div>
+        <div>
+          <h3>Why We Built FlexHub</h3>
+          <p>
+            Our core team operates systems that ingest petabytes of streaming telemetry
+            every single day. We spent years trying to scale standard open-source, commercial, and
+            cloud data services together to serve competing needs: sub-second decisions for
+            real-time control engines, fast analytical rollups, and deep historical queries over
+            the exact same data. The sheer complexity and cost of maintaining that patchwork
+            pushed us to step back and architect FlexHub from first principles.
+          </p>
+        </div>
+      </div>
+
+      <!-- Subheadline -->
+      <p class="article-subheadline">
+        A <strong style="color: var(--blue-accent)">vertically integrated</strong> time-series big data engineering ecosystem designed for
+        <strong>massive streaming telemetry</strong>. Rather than stacking complex distributed frameworks together, FlexHub
+        radically simplifies the data engineering lifecycle through an
+        <strong style="color: var(--teal)">architecture of elimination</strong>: removing serialization layers with a
+        <strong>unified zero-copy memory bus</strong>, discarding cluster coordinators, and optimizing each component with
+        <strong>native Rust execution</strong>. The result is an exceptionally fast, compute-efficient architecture that
+        scales effortlessly while saving engineering teams significant time and money.
+      </p>
+
+      <!-- ===== Article Body ===== -->
+      <div class="article-body">
+        <p>
+          Every day, our production infrastructure ingests petabytes of raw streaming telemetry.
+          We ingress IoT device telemetry, network performance telemetry, mobile position telemetry, and performance counters,
+          integrating them in real time into a massive network data model. We also have a diverse set of use cases that we need to support for the network data:
+        </p>
+        <ul style="margin-left: 1.5rem; margin-bottom: 1.5rem; line-height: 1.8;">
+          <li><strong>Real-time decision engines</strong> need low-latency, structured state from multiple sources to make and enforce decisions as events happen.</li>
+          <li><strong>DevOps teams</strong> need to see what is happening on the network right now. Their monitoring dashboards show the current state and latest metrics of each network entity, updated continuously from the stream, so for them freshness matters more than completeness.</li>
+          <li><strong>Analytics teams</strong> need to ask business intelligence questions of the same data. Their queries join telemetry with dimensional data, such as device inventory and site topology, and aggregate metrics over days or months for reporting, so for them completeness and correctness matter more than freshness.</li>
+          <li><strong>Data science teams</strong> need high-throughput access to the same historical data to train ML models and build baselines for anomaly detection.</li>
+        </ul>
+
+        <!-- Lessons Learned -->
+        <h2>Lessons Learned from the State of Big Data Technologies</h2>
+        <p>
+          Like most engineering organizations, we initially attempted to solve this with the industry's conventional playbook:
+          piping Kafka events into distributed Apache Flink and Spark Streaming clusters, buffering intermediate state in RocksDB,
+          periodically writing micro-batches out to Parquet files on cloud storage, scheduling compaction cron jobs,
+          and serving queries through distributed engines like Presto, Trino, and commercial cloud data warehouses, with custom
+          Python ETL bridges glued in between. In practice, this multi-layered stack proved extraordinarily difficult to scale
+          system-wide. Scaling each individual component is challenging enough, but maintaining operational stability, end-to-end
+          backpressure, and schema alignment across all of them required immense resources, substantial DevOps overhead, and a
+          highly specialized team with deep expertise across dozens of disparate technologies. Profiling showed our clusters were
+          spending over 60% of their total CPU cycles simply copying and re-serializing bytes between incompatible memory representations
+          (Protobuf to JVM objects, JVM to C++ state backends, state backends to Parquet, Parquet to Arrow, and Arrow to Python heaps).
+          Whenever a worker node paused for JVM garbage collection, checkpoint barriers stalled, triggering cascading TCP backpressure
+          and partition rebalancing storms across the fleet—accumulating steep cloud compute costs while pulling our engineering focus
+          into continuous infrastructure maintenance. We knew there must be a better way.
+        </p>
+
+        <!-- The Journey -->
+        <h2 id="journey">The Journey: Building an Architecture of Elimination</h2>
+        <p>
+          We took the opportunity to take a step back, better understand the core technical challenges, and really itemize the things that we didn't like about existing systems. We had quite a list of complaints:
+        </p>
+        <ul style="margin-left: 1.5rem; margin-bottom: 1.5rem; line-height: 1.8;">
+          <li><strong>Inefficiencies with data formats:</strong> Analytical formats like Parquet were designed for batch scanning of business tables, not real-time streaming shards—they lack zero-copy memory mapping and carry heavy CPU decode overhead. Meanwhile, geospatial formats like GeoJSON and standard GeoParquet duplicate identical physical coordinates, station topology, and polygon boundaries on every single observation, bloating data volumes by 14× to 70×.</li>
+          <li><strong>Scaling and elasticity in streaming frameworks:</strong> Operating distributed stream processing engines like Apache Flink and Spark Streaming at petabyte scale required constant operational intervention. Keeping them elastic as ingress fluctuated, managing state backends (like RocksDB) that grew uncontrollably, and combating JVM garbage collection pauses that caused watermark lag became an ongoing operational battle.</li>
+          <li><strong>The batch ETL and defensive coding trap:</strong> Writing batch ETL jobs to compact and sanitize raw data meant constantly writing defensive code around edge cases, late-arriving records, and transient failures. Trying to codify around every exception scenario resulted in fragile pipelines, while compaction cron jobs constantly fell behind live ingress.</li>
+        </ul>
+
+        <p>
+          Looking at that list, we realized that building another wrapper on top of existing tools would only compound the problem. Instead, we architected <strong>FlexHub</strong> around a single guiding principle: <em>an architecture of elimination</em>. For each operational friction point on our list, what could we eliminate entirely rather than try to manage?
+        </p>
+
+        <p>
+          Telemetry data is immutable, anchored in physical time, and continuous. If we eliminate intermediate format conversions with a unified Apache Arrow memory bus, eliminate distributed coordinators where single-node Rust throughput is sufficient, and eliminate duplicate geometry by storing topology once, the entire system collapses into an elegant, high-throughput pipeline:
+        </p>
+
+        <!-- Zero Copy Architecture & Pipeline Diagram -->
+        <div style="background: #091a28; border: 1px solid var(--border); border-radius: 12px; padding: 1.25rem 1rem 0.85rem; margin: 1.75rem 0 1rem; box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08);">
+          <svg viewBox="0 0 840 365" width="100%" height="auto" xmlns="http://www.w3.org/2000/svg" style="display: block; font-family: 'Source Sans 3', system-ui, sans-serif;">
+            <defs>
+              <!-- Gradients -->
+              <linearGradient id="gradIngest" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#1e293b"/>
+                <stop offset="100%" stop-color="#0f172a"/>
+              </linearGradient>
+              <linearGradient id="gradFlexStream" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#003d5c"/>
+                <stop offset="100%" stop-color="#006ead"/>
+              </linearGradient>
+              <linearGradient id="gradFlexFormat" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#005a40"/>
+                <stop offset="100%" stop-color="#00838f"/>
+              </linearGradient>
+              <linearGradient id="gradFlexDB" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#003d5c"/>
+                <stop offset="100%" stop-color="#0284c7"/>
+              </linearGradient>
+              <linearGradient id="gradPyFlex" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#1e293b"/>
+                <stop offset="100%" stop-color="#2563eb"/>
+              </linearGradient>
+              <linearGradient id="gradViz" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#311042"/>
+                <stop offset="100%" stop-color="#7c3aed"/>
+              </linearGradient>
+              <!-- Markers -->
+              <marker id="arrowCyan" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">
+                <polygon points="0 1, 7 4, 0 7" fill="#38bdf8"/>
+              </marker>
+              <marker id="arrowGold" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">
+                <polygon points="0 1, 7 4, 0 7" fill="#facc15"/>
+              </marker>
+              <marker id="arrowWhite" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">
+                <polygon points="0 1, 7 4, 0 7" fill="#e2e8f0"/>
+              </marker>
+            </defs>
+
+            <!-- Top Flow Arrows -->
+            <line x1="225" y1="70" x2="270" y2="70" stroke="#e2e8f0" stroke-width="2" marker-end="url(#arrowWhite)"/>
+            <line x1="495" y1="70" x2="540" y2="70" stroke="#e2e8f0" stroke-width="2" marker-end="url(#arrowWhite)"/>
+
+            <!-- Direct Shard Read Bus (Cyan) -->
+            <path d="M 680 115 L 680 148 L 140 148 L 140 192" fill="none" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrowCyan)"/>
+            <path d="M 420 148 L 420 192" fill="none" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrowCyan)"/>
+            <path d="M 700 148 L 700 192" fill="none" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrowCyan)"/>
+
+            <!-- Shard Bus Label Badge -->
+            <rect x="295" y="137" width="250" height="22" rx="4" fill="#0c4a6e" stroke="#38bdf8" stroke-width="1"/>
+            <text x="420" y="152" fill="#e0f2fe" font-size="11" font-weight="700" text-anchor="middle" letter-spacing="0.04em">DIRECT SHARD READ (.shd3 / HTTP Range)</text>
+
+            <!-- FlexDB to PyFlex Arrow (SQL) -->
+            <line x1="255" y1="240" x2="297" y2="240" stroke="#facc15" stroke-width="2" stroke-dasharray="4 3" marker-end="url(#arrowGold)"/>
+            <rect x="260" y="222" width="40" height="15" rx="3" fill="#422006" stroke="#facc15" stroke-width="0.8"/>
+            <text x="280" y="233" fill="#fde047" font-size="9" font-weight="700" text-anchor="middle">SQL</text>
+
+            <!-- FlexDB to Visualization Bus (Gold dashed) -->
+            <path d="M 140 280 L 140 305 L 700 305 L 700 288" fill="none" stroke="#facc15" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#arrowGold)"/>
+            <!-- SQL Bus Label Badge -->
+            <rect x="300" y="295" width="240" height="20" rx="4" fill="#451a03" stroke="#facc15" stroke-width="1"/>
+            <text x="420" y="309" fill="#fef08a" font-size="10" font-weight="700" text-anchor="middle" letter-spacing="0.03em">SQL QUERY STREAM &amp; AGGREGATIONS</text>
+
+            <!-- BOX 1: Telemetry Ingest -->
+            <rect x="25" y="35" width="200" height="70" rx="8" fill="url(#gradIngest)" stroke="#475569" stroke-width="1.5"/>
+            <text x="40" y="62" fill="#38bdf8" font-size="16">⚡</text>
+            <text x="65" y="60" fill="#ffffff" font-size="14" font-weight="700">Telemetry Ingest</text>
+            <text x="65" y="80" fill="#94a3b8" font-size="11" font-family="'Fira Code', monospace">Kafka / Redpanda / OTel</text>
+
+            <!-- BOX 2: FlexStream -->
+            <rect x="275" y="35" width="220" height="70" rx="8" fill="url(#gradFlexStream)" stroke="#38bdf8" stroke-width="1.5"/>
+            <text x="290" y="62" fill="#ffffff" font-size="16">🦀</text>
+            <text x="315" y="60" fill="#ffffff" font-size="14" font-weight="700">FlexStream</text>
+            <text x="315" y="80" fill="#bae6fd" font-size="11" font-family="'Fira Code', monospace">SIMD Arrow Streaming</text>
+
+            <!-- BOX 3: flex-format (.shd3) Storage Center -->
+            <rect x="545" y="25" width="270" height="90" rx="10" fill="url(#gradFlexFormat)" stroke="#2dd4bf" stroke-width="2"/>
+            <text x="565" y="58" fill="#ffffff" font-size="20">📦</text>
+            <text x="595" y="56" fill="#ffffff" font-size="15" font-weight="800">flex-format (.shd3)</text>
+            <text x="595" y="76" fill="#99f6e4" font-size="12" font-weight="600">Universal Binary Shards</text>
+            <text x="595" y="94" fill="#ccfbf1" font-size="10" font-family="'Fira Code', monospace">S3 / GCS / Local Storage</text>
+
+            <!-- BOX 4: FlexDB -->
+            <rect x="25" y="200" width="230" height="80" rx="8" fill="url(#gradFlexDB)" stroke="#38bdf8" stroke-width="1.5"/>
+            <text x="40" y="235" fill="#ffffff" font-size="18">🔍</text>
+            <text x="65" y="232" fill="#ffffff" font-size="14" font-weight="700">FlexDB</text>
+            <text x="65" y="250" fill="#bae6fd" font-size="11" font-weight="600">Coordinatorless SQL Engine</text>
+            <text x="65" y="268" fill="#e0f2fe" font-size="10" font-family="'Fira Code', monospace">O(1) HTTP Range Queries</text>
+
+            <!-- BOX 5: PyFlex -->
+            <rect x="305" y="200" width="230" height="80" rx="8" fill="url(#gradPyFlex)" stroke="#60a5fa" stroke-width="1.5"/>
+            <text x="320" y="235" fill="#ffffff" font-size="18">🐍</text>
+            <text x="345" y="232" fill="#ffffff" font-size="14" font-weight="700">PyFlex</text>
+            <text x="345" y="250" fill="#bfdbfe" font-size="11" font-weight="600">Zero-Copy Python Analytics</text>
+            <text x="345" y="268" fill="#dbeafe" font-size="10" font-family="'Fira Code', monospace">Polars &amp; NumPy (&lt;1µs C FFI)</text>
+
+            <!-- BOX 6: GPU Visualization -->
+            <rect x="585" y="200" width="230" height="80" rx="8" fill="url(#gradViz)" stroke="#c084fc" stroke-width="1.5"/>
+            <text x="600" y="235" fill="#ffffff" font-size="18">🌍</text>
+            <text x="625" y="232" fill="#ffffff" font-size="14" font-weight="700">GPU Visualization</text>
+            <text x="625" y="250" fill="#e9d5ff" font-size="11" font-weight="600">4D Spatial Visualization</text>
+            <text x="625" y="268" fill="#f3e8ff" font-size="10" font-family="'Fira Code', monospace">WebGPU 60 FPS in Browser</text>
+
+            <!-- Bottom Legend -->
+            <line x1="140" y1="345" x2="175" y2="345" stroke="#38bdf8" stroke-width="2"/>
+            <circle cx="157" cy="345" r="3" fill="#38bdf8"/>
+            <text x="185" y="349" fill="#94a3b8" font-size="11" font-weight="600">Direct Shard Read (Zero-Copy .shd3 via mmap / HTTP Byte Range)</text>
+
+            <line x1="535" y1="345" x2="570" y2="345" stroke="#facc15" stroke-width="2" stroke-dasharray="4 3"/>
+            <circle cx="552" cy="345" r="3" fill="#facc15"/>
+            <text x="580" y="349" fill="#94a3b8" font-size="11" font-weight="600">Dynamic SQL Queries &amp; Aggregations (via FlexDB)</text>
+          </svg>
+        </div>
+        <div class="pipeline-caption">
+          Unified Zero-Copy Memory Bus — 64-Byte Aligned Apache Arrow Across Ingest, Storage, SQL, Python, and GPU Visualization
+        </div>
+
+        <h3>How the Pieces Tie Together</h3>
+        <p>
+          Each crate in the ecosystem was designed to solve one specific layer of the telemetry lifecycle while sharing the exact
+          same underlying data representation:
+        </p>
+
+        <div class="journey-grid">
+          <!-- flex-format -->
+          <div class="journey-card">
+            <div class="journey-header">
+              <span class="journey-num">1</span>
+              <span class="journey-title"><code>flex-format</code> — The Universal Binary Shard</span>
+            </div>
+            <p>
+              We started at the storage boundary, and the efficiency gains were game-changing: the universal <strong><code>.shd3</code></strong>
+              binary format is <strong>orders of magnitude smaller and faster</strong> than conventional alternatives. Traditional formats force a painful
+              trade-off: text formats like GeoJSON and CSV are human-readable but outrageously bloated, while columnar formats like Parquet carry heavy
+              decoding overhead and duplicate metadata across millions of streaming shards.
+            </p>
+            <p>
+              <code>flex-format</code> cuts through that waste. By separating static topology (such as unchanging coordinates and sensor boundaries) from recurring
+              temporal metric values, and applying inline dictionary compression, our shards are typically <strong>14× to 50× smaller</strong>. Even better,
+              because the format directly mirrors native CPU memory (64-byte aligned Apache Arrow), there is <strong>zero CPU parsing overhead</strong>. When a query
+              engine, Python script, or WebGPU client opens a shard, it doesn't spend seconds decompressing and unpacking rows—it maps the bytes directly
+              into memory and starts computing instantly. It turns multi-minute data loading bottlenecks into sub-millisecond operations.
+            </p>
+          </div>
+
+          <!-- flexstream -->
+          <div class="journey-card">
+            <div class="journey-header">
+              <span class="journey-num">2</span>
+              <span class="journey-title"><code>flexstream</code> — Native Rust Streaming Ingest</span>
+            </div>
+            <p>
+              Instead of running multi-node JVM clusters to aggregate streams, we wrote a single-binary native Rust streaming engine.
+              FlexStream consumes partitions directly into pre-allocated Arrow slabs, maintains local tumbling and sliding window
+              aggregations using lock-striped in-memory hash tables (<code>DashMap</code>), and commits clean <code>.shd3</code> shards to
+              object storage. A single container running on 2–3 CPU cores comfortably replaces an entire distributed Flink deployment,
+              with zero master nodes, zero ZooKeeper, and zero garbage collection pauses.
+            </p>
+          </div>
+
+          <!-- flexdb -->
+          <div class="journey-card">
+            <div class="journey-header">
+              <span class="journey-num">3</span>
+              <span class="journey-title"><code>flexdb</code> — Coordinatorless Analytical SQL</span>
+            </div>
+            <p>
+              Traditional data lakehouses rely on heavy external metadata catalogs (like Hive Metastore, Iceberg registries, or cloud catalogs)
+              and distributed lock managers just to keep track of which files belong to which partitions. FlexDB eliminates that entire metadata
+              burden. Because <code>flex-format</code> and <code>flexdb</code> are inherently <strong>time-aware</strong>, the system understands
+              how data is partitioned by its very nature. When a query requests a time window, FlexDB doesn't need to consult a catalog or wait on
+              locks—it knows deterministically and instantly which exact shard files contain that data.
+            </p>
+            <p>
+              Built on Apache DataFusion, FlexDB nodes run as completely stateless, coordinatorless pods. They target the required files directly,
+              fetch <em>only</em> the requested column byte ranges using parallel HTTP <code>GET</code> range requests from commodity S3 or GCS
+              buckets, and stream analytical results in milliseconds. There are no catalog services to maintain, no cluster coordinators to fail,
+              and no expensive full table scans.
+            </p>
+          </div>
+
+          <!-- pyflex -->
+          <div class="journey-card">
+            <div class="journey-header">
+              <span class="journey-num">4</span>
+              <span class="journey-title"><code>pyflex</code> — Sub-Microsecond Python DataFrames</span>
+            </div>
+            <p>
+              Data scientists and incident response engineers shouldn't have to wait minutes for Python to deserialize Parquet or CSV files.
+              PyFlex exposes our Rust decoders to Python via PyO3 and the Arrow C Data Interface (<code>PyCapsule</code>). Passing a
+              multi-gigabyte shard into a Polars or PyArrow DataFrame takes less than one microsecond—because it is a zero-copy pointer transfer,
+              not a memory copy.
+            </p>
+          </div>
+
+          <!-- flexlog -->
+          <div class="journey-card">
+            <div class="journey-header">
+              <span class="journey-num">5</span>
+              <span class="journey-title"><code>flexlog</code> — Autonomous Root-Cause Incident Analysis</span>
+            </div>
+            <p>
+              To complete the operational picture, we built FlexLog: a high-velocity Kubernetes log harvester that compresses cluster
+              logs into <code>.shd3</code> format and clusters error embeddings locally via ONNX Runtime. When an outage occurs, an autonomous
+              agent correlates error spikes across services and isolates root causes in real time, long before manual dashboards can be refreshed.
+            </p>
+          </div>
+        </div>
+
+        <!-- Connection to GPU visualization -->
+        <h2 id="visualization">From Stream to Screen: Zero-Copy GPU Visualization</h2>
+
+        <div class="viz-banner">
+          <div class="gt-icon">🌍</div>
+          <div>
+            <h3>Proving Zero-Copy at GPU Scale</h3>
+            <p>
+              The same shards FlexHub produces drive a GPU-accelerated 4D visualization engine capable of rendering
+              1.47 million H3 hexagons and 83,000 animated flight tracks at 60 FPS in a standard web browser, without a
+              tile server or backend rendering farm.
+            </p>
+            <p>
+              A browser renderer is only the front-facing surface of a broader data engineering effort.
+              <strong>FlexHub is the engine behind that surface.</strong> The exact same Flex binary formats
+              produced by FlexStream on Kafka ingress flow through object storage and into WebGPU compute shaders with zero
+              intermediate re-encoding. FlexHub is the data factory; the GPU is the lens.
+            </p>
+          </div>
+        </div>
+
+        <!-- Agentic-First Data Engineering Platform -->
+        <h2>Agentic-First Data Engineering Platform</h2>
+        <p>
+          Most big data platforms treat AI as an external novelty—a chatbot bolted onto decades-old frameworks.
+          We took the opposite approach: <strong>FlexHub was designed from the ground up as an agentic-first data engineering platform</strong>.
+          Every crate, configuration schema, and architectural specification is built so that autonomous coding agents have a deep,
+          first-class understanding of the system's inner workings, zero-copy memory layouts, and operational invariants.
+        </p>
+
+        <p>
+          Instead of expecting developers to write thousands of lines of imperative Java or Scala code, fight with build dependencies,
+          or memorize complex distributed configurations, FlexHub equips coding agents with <strong>integrated skills</strong> and
+          guided <strong>slash workflows</strong> across every layer of the ecosystem:
+        </p>
+
+        <!-- Agentic Capabilities Grid -->
+        <div style="display: grid; grid-template-columns: repeat(2, 1fr); gap: 1rem; margin: 1.5rem 0 1.75rem;">
+          <div style="background: var(--bg-alt); border: 1px solid var(--border); border-radius: 8px; padding: 1.25rem;">
+            <div style="font-family: var(--font-mono); font-size: 0.85rem; font-weight: 700; color: var(--blue-accent); margin-bottom: 0.35rem;">/generate-flex-pipeline</div>
+            <div style="font-weight: 700; font-size: 0.95rem; color: var(--navy); margin-bottom: 0.4rem;">Author Streaming Pipelines</div>
+            <p style="font-size: 0.85rem; color: #475569; line-height: 1.5; margin: 0;">Agents inspect raw telemetry streams, configure schema unnesting, stateful counter deltas, dictionary interning, and synthesize production-ready <code>pipeline.yaml</code> configs in seconds.</p>
+          </div>
+          <div style="background: var(--bg-alt); border: 1px solid var(--border); border-radius: 8px; padding: 1.25rem;">
+            <div style="font-family: var(--font-mono); font-size: 0.85rem; font-weight: 700; color: var(--teal); margin-bottom: 0.35rem;">/generate-flex-ingest</div>
+            <div style="font-weight: 700; font-size: 0.95rem; color: var(--navy); margin-bottom: 0.4rem;">Convert to flex-format</div>
+            <p style="font-size: 0.85rem; color: #475569; line-height: 1.5; margin: 0;">Agents evaluate raw historical Parquet or CSV datasets, analyze categorical cardinalities, decouple static spatial geometry, and batch-encode compact <code>.shd3</code> shards automatically.</p>
+          </div>
+        </div>
+
+        <p>
+          Because our pipeline architecture is declarative and agentic-first, an engineer can give an autonomous coding agent a high-level heuristic task:
+        </p>
+
+        <div class="callout callout--teal" style="font-style: italic; margin: 1.25rem 0;">
+          <p>
+            "Please perform a deep heuristic investigation on the <code>edge-router-telemetry</code> stream on the Redpanda broker.
+            The data contains nested interface arrays with cumulative counter metrics that I would like you to unnest, discover, and calculate the delta columns for.
+            Generate the Level 1 FlexStream job configuration to produce the <code>level1-router-metrics</code> dataset preserving both the raw counters and computed deltas."
+          </p>
+        </div>
+
+        <p>
+          The agent inspects live stream samples, analyzes the JSON payload hierarchy to configure a <code>json_unnest</code>
+          fan-out stage, establishes per-interface key state using a <code>lag</code> stage to compute monotonic counter deltas,
+          and projects the columns into a MetricFlex (<code>mfb</code>) sink preserving both raw cumulative counters and computed
+          deltas, where categorical strings are automatically dictionary-interned into <code>enum32</code> fields:
+        </p>
+
+        <div class="code-block">
+          <div class="code-block-header">
+            <span class="code-dot code-dot--r"></span>
+            <span class="code-dot code-dot--y"></span>
+            <span class="code-dot code-dot--g"></span>
+            <span class="code-block-label">pipelines/level1-router-metrics.yaml — Real FlexStream Level 1 Job Config</span>
+          </div>
+          <pre><span class="ck">name:</span> <span class="cs">level1-router-metrics</span>
+<span class="ck">version:</span> <span class="cn">1</span>
+
+<span class="ck">source:</span>
+  <span class="ck">type:</span> <span class="cs">kafka</span>
+  <span class="ck">env:</span> <span class="cs">PROD</span>
+  <span class="ck">topic_id:</span> <span class="cs">edge.router.telemetry</span>
+  <span class="ck">topic_name:</span> <span class="cs">edge.router.telemetry</span>
+  <span class="ck">format:</span> <span class="cs">json</span>
+  <span class="ck">consumer_group:</span> <span class="cs">flexstream-l1-router-metrics</span>
+  <span class="ck">startup_mode:</span> <span class="cs">latest-offset</span>
+  <span class="ck">event_watermark:</span> <span class="cs">event_time</span>
+
+<span class="ck">stages:</span>
+  <span class="cc"># Unnest nested interfaces[] array into individual tabular records</span>
+  - <span class="ck">type:</span> <span class="cs">json_unnest</span>
+    <span class="ck">unnests:</span>
+      - <span class="ck">name:</span> <span class="cs">router_interfaces</span>
+        <span class="ck">source_field:</span> <span class="cs">payload</span>
+        <span class="ck">array_path:</span> <span class="cs">"$.interfaces[*]"</span>
+        <span class="ck">columns:</span>
+          - { <span class="ck">path:</span> <span class="cs">"$.name"</span><span class="ck">,       output:</span> <span class="cs">interface_name</span><span class="ck">, type:</span> <span class="cs">string</span> }
+          - { <span class="ck">path:</span> <span class="cs">"$.octets_in"</span><span class="ck">,  output:</span> <span class="cs">octets_in</span><span class="ck">,      type:</span> <span class="cs">i64</span> }
+          - { <span class="ck">path:</span> <span class="cs">"$.octets_out"</span><span class="ck">, output:</span> <span class="cs">octets_out</span><span class="ck">,     type:</span> <span class="cs">i64</span> }
+          - { <span class="ck">path:</span> <span class="cs">"$.packets_in"</span><span class="ck">, output:</span> <span class="cs">packets_in</span><span class="ck">,    type:</span> <span class="cs">i64</span> }
+          - { <span class="ck">path:</span> <span class="cs">"$.packets_out"</span><span class="ck">, output:</span> <span class="cs">packets_out</span><span class="ck">,   type:</span> <span class="cs">i64</span> }
+
+  <span class="cc"># Stateful delta: per-interface lag turns cumulative counters into per-interval deltas</span>
+  - <span class="ck">type:</span> <span class="cs">lag</span>
+    <span class="ck">key:</span> <span class="cv">[router_id, interface_name]</span>
+    <span class="ck">floor_at_zero:</span> <span class="cv">true</span>
+    <span class="ck">state_ttl:</span> <span class="cn">300</span>
+    <span class="ck">columns:</span>
+      - { <span class="ck">source:</span> <span class="cs">octets_in</span><span class="ck">,   output:</span> <span class="cs">octets_in_delta</span> }
+      - { <span class="ck">source:</span> <span class="cs">octets_out</span><span class="ck">,  output:</span> <span class="cs">octets_out_delta</span> }
+      - { <span class="ck">source:</span> <span class="cs">packets_in</span><span class="ck">,  output:</span> <span class="cs">packets_in_delta</span> }
+      - { <span class="ck">source:</span> <span class="cs">packets_out</span><span class="ck">, output:</span> <span class="cs">packets_out_delta</span> }
+
+  <span class="cc"># Select and project columns: preserve raw cumulative counters alongside computed deltas</span>
+  - <span class="ck">type:</span> <span class="cs">column_select</span>
+    <span class="ck">columns:</span>
+      - <span class="cv">router_id</span>
+      - <span class="cv">interface_name</span>
+      - <span class="cv">datacenter</span>
+      - <span class="cv">firmware</span>
+      - <span class="cv">event_time</span>
+      - <span class="cv">octets_in</span>
+      - <span class="cv">octets_in_delta</span>
+      - <span class="cv">octets_out</span>
+      - <span class="cv">octets_out_delta</span>
+      - <span class="cv">packets_in</span>
+      - <span class="cv">packets_in_delta</span>
+      - <span class="cv">packets_out</span>
+      - <span class="cv">packets_out_delta</span>
+
+<span class="ck">output:</span>
+  <span class="ck">format:</span> <span class="cs">mfb</span>
+  <span class="ck">gcs_bucket:</span> <span class="cs">"gs://telemetry-lakehouse/level1-router-metrics/"</span>
+  <span class="ck">shard_period:</span> <span class="cs">60s</span>
+  <span class="ck">epoch_interval:</span> <span class="cs">10s</span>
+  <span class="ck">flush_mode:</span> <span class="cs">on_close</span>
+  <span class="ck">manifest:</span>
+    <span class="ck">live_ttl:</span> <span class="cs">"168h"</span>
+    <span class="ck">merged_interval:</span> <span class="cs">"1h"</span>
+    <span class="ck">merged_ttl:</span> <span class="cs">"720h"</span>
+  <span class="ck">static_columns:</span> <span class="cv">[]</span>
+  <span class="ck">temporal_columns:</span>
+    - { <span class="ck">name:</span> <span class="cs">router_id</span><span class="ck">,        type:</span> <span class="cs">enum32</span> }
+    - { <span class="ck">name:</span> <span class="cs">interface_name</span><span class="ck">,    type:</span> <span class="cs">enum32</span> }
+    - { <span class="ck">name:</span> <span class="cs">datacenter</span><span class="ck">,        type:</span> <span class="cs">enum32</span> }
+    - { <span class="ck">name:</span> <span class="cs">firmware</span><span class="ck">,          type:</span> <span class="cs">enum32</span> }
+    - { <span class="ck">name:</span> <span class="cs">event_time</span><span class="ck">,        type:</span> <span class="cs">timestamp_s</span> }
+    - { <span class="ck">name:</span> <span class="cs">octets_in</span><span class="ck">,         type:</span> <span class="cs">int64</span> }
+    - { <span class="ck">name:</span> <span class="cs">octets_in_delta</span><span class="ck">,   type:</span> <span class="cs">int64</span> }
+    - { <span class="ck">name:</span> <span class="cs">octets_out</span><span class="ck">,        type:</span> <span class="cs">int64</span> }
+    - { <span class="ck">name:</span> <span class="cs">octets_out_delta</span><span class="ck">,  type:</span> <span class="cs">int64</span> }
+    - { <span class="ck">name:</span> <span class="cs">packets_in</span><span class="ck">,        type:</span> <span class="cs">int64</span> }
+    - { <span class="ck">name:</span> <span class="cs">packets_in_delta</span><span class="ck">,  type:</span> <span class="cs">int64</span> }
+    - { <span class="ck">name:</span> <span class="cs">packets_out</span><span class="ck">,       type:</span> <span class="cs">int64</span> }
+    - { <span class="ck">name:</span> <span class="cs">packets_out_delta</span><span class="ck">, type:</span> <span class="cs">int64</span> }</pre>
+        </div>
+
+        <p>
+          The entire developer experience is designed for this synergy: humans set the architectural goals, and coding agents
+          use built-in FlexHub skills to build, optimize, and maintain the data pipelines.
+        </p>
+
+        <!-- Operational Results -->
+        <h2 id="results">Production Results: What Happened When We Switched</h2>
+        <p>
+          We didn't build FlexHub as a theoretical exercise; we built it to solve real operational bottlenecks in our production environments.
+          Migrating our high-velocity streaming workloads to FlexHub delivered immediate, measurable efficiencies:
+        </p>
+
+        <div class="results-grid">
+          <div class="result-card">
+            <div class="result-metric">90% Less</div>
+            <div class="result-label">Storage &amp; Egress Costs</div>
+            <p class="result-desc">
+              Shrunk storage footprints by 14× to 50×, cutting our monthly cloud storage and data transfer bills by up to 90%.
+            </p>
+          </div>
+
+          <div class="result-card">
+            <div class="result-metric">55× Cheaper</div>
+            <div class="result-label">Streaming Compute</div>
+            <p class="result-desc">
+              A 70,000 msg/sec pipeline dropped from a 41-container cluster ($3,500/month) to a single lightweight process ($64/month).
+            </p>
+          </div>
+
+          <div class="result-card">
+            <div class="result-metric">Hundreds of $K</div>
+            <div class="result-label">Query Costs Eliminated</div>
+            <p class="result-desc">
+              Replaced expensive multi-terabyte warehouse scans with direct, sub-millisecond lookups for operational dashboards.
+            </p>
+          </div>
+
+          <div class="result-card">
+            <div class="result-metric">Hours, Not Weeks</div>
+            <div class="result-label">Pipeline Delivery &amp; Verification</div>
+            <p class="result-desc">
+              Eliminated manual job codification, debugging cycles, and cluster scale tuning. Our streamlined authoring process delivers verified, soaked production jobs in hours instead of weeks.
+            </p>
+          </div>
+        </div>
+
+        <!-- Community Callout -->
+        <h2>Excited to Release to the Community</h2>
+        <p>
+          Building FlexHub changed how we think about high-scale streaming systems. It proved to us that massive telemetry scale does not
+          require massive operational complexity. By designing for the physical reality of the data and eliminating unnecessary translation
+          layers, you can build systems that are simultaneously simpler, orders of magnitude faster, and drastically cheaper to run.
+        </p>
+
+        <p>
+          Today, we are releasing the core of FlexHub under the open-source Apache 2.0 license. We are excited to see what the community
+          builds with it—whether that means scaling IoT sensor meshes, tracking aerospace and automotive fleets, monitoring cloud infrastructure,
+          or connecting new visualization experiences.
+        </p>
+
+        <p>
+          We welcome contributions of every kind: benchmarking against your telemetry datasets, authoring new declarative pipeline stages,
+          adding spatial extensions to FlexDB, or testing autonomous agent workflows.
+        </p>
+      </div>
+
+      <!-- ===== CTA Section ===== -->
+      <section class="cta-section">
+        <h2>Explore FlexHub on GitHub</h2>
+        <p>Run the full end-to-end streaming and query pipeline on your laptop in 60 seconds.</p>
+        <div class="cta-buttons">
+          <a class="cta-btn cta-btn--primary" href="https://github.com/flexhub-core/flexhub-core">
+            <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor">
+              <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/>
+            </svg>
+            Explore on GitHub
+          </a>
+          <a class="cta-btn cta-btn--secondary" href="https://github.com/flexhub-core/flexhub-core/tree/main/docs/architecture">
+            Read Architecture Suite
+          </a>
+        </div>
+      </section>
+    </article>
+
+    <!-- ===== Footer ===== -->
+    <footer class="site-footer">
+      <p style="margin-bottom: 0.5rem;">
+        <strong>FlexHub</strong> is an open-source project licensed under the
+        <a href="https://github.com/flexhub-core/flexhub-core/blob/main/LICENSE">Apache License Version 2.0</a>.
+      </p>
+      <p>
+        Built by Shawn Owston and the <a href="https://github.com/flexhub-core">FlexHub Core Engineering Team</a> · 2026
+      </p>
+    </footer>
+  </body>
+</html>

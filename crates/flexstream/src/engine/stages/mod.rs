@@ -1,0 +1,60 @@
+//! Composable pipeline stage implementations.
+//!
+//! Each module wraps an existing transform/engine function behind the
+//! `Stage` trait, making it chainable in a `StageChainExecutor`.
+
+pub mod avro_decode;
+pub mod avro_translate;
+pub mod column_transform;
+pub mod derive;
+pub mod enrich;
+pub mod expression;
+pub mod h3_enrich;
+pub mod join;
+pub mod json_to_struct;
+pub mod json_unnest;
+pub mod lag;
+pub mod log_alert;
+pub mod log_anomaly;
+pub mod log_bloom;
+pub mod log_embed;
+pub mod map_extract;
+pub mod route_by_field;
+pub mod fan_out;
+pub mod aggregate;
+pub mod window_assign;
+pub mod window_flush;
+// pub mod ai_causal_clustering;
+pub mod webhook_dispatch;
+pub mod row_filter;
+pub mod row_key;
+pub mod stateful_pivot;
+pub mod regional_incident_flatten;
+pub mod kv_array_extract;
+pub mod column_select;
+pub mod melt;
+pub mod vstat_unnest;
+pub mod array_aggregate;
+pub mod array_collect;
+pub mod array_enrich;
+pub mod array_enrich_lookup;
+pub mod array_extract_field;
+pub mod array_filter;
+pub mod array_pad;
+pub mod array_transform;
+pub mod type_cast;
+pub mod value_map;
+pub mod direct_state_update;
+pub mod slot_window_state_update;
+pub mod state_enrich;
+pub mod temporal_join;
+pub mod linear_interpolate;
+pub mod map_to_array;
+pub mod table_join;
+pub mod table_merge;
+pub mod conditional_column;
+pub mod array_project;
+pub mod thermal_triangulate;
+pub mod acoustic_locate;
+pub mod anomaly_score;
+pub mod track_behaviour;

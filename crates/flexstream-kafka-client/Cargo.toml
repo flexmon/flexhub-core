@@ -1,0 +1,39 @@
+[package]
+name = "flexstream-kafka-client"
+version.workspace = true
+edition.workspace = true
+description = "Vendor-neutral Kafka client with two-level config merge, native property passthrough, and OIDC token management"
+authors = ["Flex Ecosystem Contributors"]
+
+[dependencies]
+# No `curl` feature. librdkafka links libcurl for exactly one thing: its BUILT-IN
+# OIDC token fetch, reached only via `sasl.oauthbearer.method=oidc`. This crate
+# always sets that property to `"default"` (see config.rs), which routes token
+# acquisition through the Rust callback in auth/oauth.rs using reqwest. Enabling
+# `curl` therefore adds no reachable behaviour, but it drags libcurl and ~25
+# transitive shared objects (gnutls, krb5, openldap, librtmp, libssh2, nghttp2,
+# brotli, libpsl, libidn2, …) into every runtime image.
+#
+# `cmake-build` IS enabled, and deliberately so. Without it rdkafka-sys falls
+# back to librdkafka's autotools `configure` script, which needs `make` and a
+# handful of other host tools that the slim Rust images do not ship. flexstream
+# already enabled it; setting it here means every consumer of this crate builds
+# librdkafka the same documented way, on the same builder package list.
+#
+# One wrinkle that comes with `cmake-build`: librdkafka's rdkafka_conf.c writes
+# `#ifdef WITH_OAUTHBEARER_OIDC / #include <curl/curl.h>`, but its config.h.in
+# declares that macro with CMake's `#cmakedefine01`, which always emits a
+# definition — 0 or 1. So `#ifdef` is true even when OIDC is off, and the curl
+# HEADERS must be installed in every builder that compiles this crate. They are
+# a compile-time dependency only; -DWITH_CURL=0 means libcurl is never linked,
+# and each Dockerfile asserts its absence from the final binary with ldd.
+rdkafka    = { version = "0.36", features = ["ssl", "sasl", "tokio", "cmake-build"] }
+serde      = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+base64     = { workspace = true }
+tokio      = { workspace = true, features = ["full"] }
+tracing    = { workspace = true }
+anyhow     = { workspace = true }
+thiserror  = { workspace = true }
+async-trait = { workspace = true }
+futures    = { workspace = true }

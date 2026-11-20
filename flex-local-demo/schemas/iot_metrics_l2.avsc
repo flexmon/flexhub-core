@@ -1,0 +1,25 @@
+{
+  "type": "record",
+  "name": "MetricsL2",
+  "namespace": "com.flex.demo.iot",
+  "doc": "Level 2 loopback (topic iot.metrics.l2): one row per (storm_band, sensor_model) per closed hop window (size 300 s, slide 60 s), tracking sensors only. Types follow flexstream's aggregation output: group-by columns are strings; sum/min/max keep their input type (samples and storm_category Int64, others Float64); count is Int64; win_start/win_end are epoch seconds and win_time is epoch milliseconds (win_end * 1000 - 1).",
+  "fields": [
+    { "name": "storm_band",               "type": "string", "doc": "eye | eyewall | rainband | outer (tracking sensors are never outside)." },
+    { "name": "sensor_model",             "type": "string", "doc": "low-level | mid-level | upper-level." },
+    { "name": "readings",                 "type": "long",   "doc": "Number of sensor reports in the window." },
+    { "name": "samples",                  "type": "long",   "doc": "SUM(samples): samples taken in the window." },
+    { "name": "hurricane_force_readings", "type": "double", "doc": "SUM(hurricane_force): reports of wind >= 33 m/s." },
+    { "name": "hurricane_force_pct",      "type": "double", "doc": "hurricane_force_readings * 100 / readings." },
+    { "name": "pressure_min",             "type": "double", "doc": "MIN(sea_level_pressure_hpa)." },
+    { "name": "pressure_avg",             "type": "double", "doc": "AVG(sea_level_pressure_hpa)." },
+    { "name": "wind_max",                 "type": "double", "doc": "MAX(wind_speed_ms)." },
+    { "name": "wind_avg",                 "type": "double", "doc": "AVG(wind_speed_ms)." },
+    { "name": "rain_max",                 "type": "double", "doc": "MAX(rain_rate_mmh)." },
+    { "name": "air_temp_avg",             "type": "double", "doc": "AVG(air_temp_c)." },
+    { "name": "battery_min",              "type": "double", "doc": "MIN(battery_pct): the weakest sensor's charge." },
+    { "name": "storm_category",           "type": "long",   "doc": "MAX(storm_category) in the window." },
+    { "name": "win_start",                "type": "long",   "doc": "Window start, epoch seconds." },
+    { "name": "win_end",                  "type": "long",   "doc": "Window end (exclusive), epoch seconds." },
+    { "name": "win_time",                 "type": "long",   "doc": "Last millisecond inside the window." }
+  ]
+}

@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>flexdb-wasm prototype</title>
+  <style>
+    body { background: #0b0d14; color: #d6d8e6; font: 13px ui-monospace, Menlo, monospace; margin: 24px; }
+    h1 { font-size: 16px; color: #8fa8ff; margin: 0 0 4px; }
+    h2 { font-size: 13px; color: #8fa8ff; margin: 22px 0 6px; text-transform: uppercase; letter-spacing: 1px; }
+    .sub { color: #6c7090; margin-bottom: 16px; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { text-align: left; padding: 4px 8px; border-bottom: 1px solid #1d2030; vertical-align: top; }
+    th { color: #6c7090; font-weight: normal; }
+    td.n { text-align: right; white-space: nowrap; }
+    .ok { color: #7cff9c; } .bad { color: #ff7070; } .warn { color: #ffc060; }
+    pre { white-space: pre-wrap; color: #9aa0c0; margin: 2px 0; font-size: 11px; }
+    textarea { width: 100%; height: 70px; background: #11131d; color: #e0e2f0; border: 1px solid #2a2e45; font: inherit; padding: 6px; }
+    button { background: #1a1f3a; color: #a8b4ff; border: 1px solid #3a4280; padding: 4px 12px; font: inherit; cursor: pointer; }
+    #status { color: #ffc060; }
+  </style>
+</head>
+<body>
+  <h1>flexdb-wasm — FlexDB's DataFusion engine in the browser</h1>
+  <div class="sub">DataFusion 46 + flex-format → wasm32. Same table shape, epoch pruning and UDFs as FlexDB. <span id="status">loading…</span></div>
+
+  <h2>Engine</h2>
+  <table id="engine"></table>
+
+  <h2>Datasets loaded from flex shards</h2>
+  <table id="datasets"><tr><th>table</th><th>source</th><th class="n">rows</th><th class="n">epochs</th><th class="n">decoded MB</th><th class="n">fetch ms</th><th class="n">decode+register ms</th></tr></table>
+
+  <h2>Queries (median of 3 after 1 warm-up)</h2>
+  <table id="queries"><tr><th>query</th><th class="n">ms</th><th class="n">result rows</th><th>first rows</th></tr></table>
+
+  <h2>Checks</h2>
+  <table id="checks"></table>
+
+  <h2>Ad-hoc SQL</h2>
+  <textarea id="sql">SELECT airline, COUNT(*) AS flights, AVG(demand_mbps) AS avg_mbps FROM aircraft WHERE _epoch = 30 AND demand_mbps > 0 GROUP BY airline ORDER BY flights DESC LIMIT 10</textarea>
+  <div><button id="run">Run</button> <span id="adhoc-ms"></span></div>
+  <pre id="adhoc"></pre>
+
+<script type="module">
+import init, { FlexEngine } from '../pkg/flexdb_wasm.js';
+
+const DATA = './data/mobile-demand-sim/';
+const $ = (id) => document.getElementById(id);
+const fmt = (n, d = 1) => Number(n).toLocaleString(undefined, { maximumFractionDigits: d });
+const row = (tbl, cells, cls = []) => {
+  const tr = document.createElement('tr');
+  cells.forEach((c, i) => { const td = document.createElement('td'); td.textContent = c; if (cls[i]) td.className = cls[i]; tr.appendChild(td); });
+  $(tbl).appendChild(tr);
+};
+const results = { datasets: {}, queries: {}, checks: {}, engine: {} };
+window.__bench = results;
+
+async function gzipSize(buf) {
+  const s = new Blob([buf]).stream().pipeThrough(new CompressionStream('gzip'));
+  return (await new Response(s).arrayBuffer()).byteLength;
+}
+
+// ── 1. Engine boot ───────────────────────────────────────────────────────────
+let t0 = performance.now();
+const wasmBytes = await (await fetch('../pkg/flexdb_wasm_bg.wasm')).arrayBuffer();
+const exports = await init({ module_or_path: wasmBytes });
+const engine = new FlexEngine();
+window.engine = engine;
+results.engine = {
+  wasmBytes: wasmBytes.byteLength,
+  wasmGzipBytes: await gzipSize(wasmBytes),
+  bootMs: performance.now() - t0,
+};
+row('engine', ['wasm size', `${fmt(results.engine.wasmBytes / 1e6, 2)} MB raw / ${fmt(results.engine.wasmGzipBytes / 1e6, 2)} MB gzip`]);
+row('engine', ['boot (compile + init + UDF registration)', `${fmt(results.engine.bootMs, 0)} ms`]);
+
+// ── 2. Load flex datasets through the engine API ─────────────────────────────
+async function loadFlex(name, manifestFile, shardCount, window) {
+  const tf = performance.now();
+  const manifestText = await (await fetch(DATA + manifestFile)).text();
+  const manifest = JSON.parse(manifestText);
+  const base = new Uint8Array(await (await fetch(DATA + manifest.base)).arrayBuffer());
+  const shards = [];
+  for (const s of manifest.shards.slice(0, shardCount)) {
+    shards.push([s, new Uint8Array(await (await fetch(DATA + s.file)).arrayBuffer())]);
+  }
+  const fetchMs = performance.now() - tf;
+  const td = performance.now();
+  engine.createFlexTable(name, manifestText, base);
+  for (const [s, bytes] of shards) engine.addShard(name, bytes, s.epochs[0], window?.[0], window?.[1]);
+  const decodeMs = performance.now() - td;
+  const info = JSON.parse(engine.tables())[name];
+  results.datasets[name] = { ...info, fetchMs, decodeMs, manifest };
+  row('datasets', [name, `${manifest.format} · ${manifestFile}${window ? ` (epochs ${window[0]}–${window[0] + window[1] - 1})` : ''}`,
+    fmt(info.rows, 0), info.epochs, fmt(info.dataBytes / 1e6), fmt(fetchMs, 0), fmt(decodeMs, 0)], ['', '', 'n', 'n', 'n', 'n', 'n']);
+}
+
+$('status').textContent = 'loading datasets…';
+await loadFlex('revenue', 'airline_revenue.manifest.json', 1);
+await loadFlex('aircraft', 'aircraft_tracks.manifest.json', 1);
+await loadFlex('demand', 'demand_metrics.manifest.json', 1, [0, 2]);
+row('engine', ['wasm memory after load', `${fmt(engine.memoryBytes() / 1e6)} MB`]);
+
+// ── 3. Benchmark queries (DataFusion dialect, as flexops-dashboards writes it) ──
+const start = results.datasets.revenue.manifest.startTimestamp;
+const iso = (sec) => new Date(sec * 1000).toISOString().replace('.000Z', 'Z');
+const QUERIES = [
+  ['COUNT(*) over 3.6M rows', 'SELECT COUNT(*) AS n FROM revenue'],
+  ['GROUP BY dictionary column', 'SELECT airline, SUM(revenue_usd) AS revenue FROM revenue GROUP BY airline ORDER BY revenue DESC LIMIT 10'],
+  ['time series (GROUP BY _epoch_start)', 'SELECT _epoch_start, SUM(revenue_usd) AS revenue FROM revenue GROUP BY _epoch_start ORDER BY _epoch_start'],
+  ['window: top 3 airlines per epoch', `WITH per AS (SELECT _epoch, airline, SUM(revenue_usd) AS r FROM revenue GROUP BY _epoch, airline)
+     SELECT _epoch, airline, r FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY _epoch ORDER BY r DESC) AS rn FROM per) WHERE rn <= 3 ORDER BY _epoch, rn`],
+  ['CTE join across datasets', `WITH d AS (SELECT airline, AVG(demand_mbps) AS avg_demand FROM aircraft WHERE demand_mbps > 0 GROUP BY airline),
+     r AS (SELECT airline, SUM(revenue_usd) AS revenue FROM revenue GROUP BY airline)
+     SELECT d.airline, d.avg_demand, r.revenue FROM d JOIN r ON d.airline = r.airline ORDER BY r.revenue DESC LIMIT 10`],
+  ['row-level hash join (600k × 600k)', `SELECT COUNT(*) AS n, SUM(r.revenue_usd) AS revenue FROM aircraft a JOIN revenue r
+     ON a._entity_id = r._entity_id AND a._epoch = r._epoch WHERE a._epoch BETWEEN 0 AND 9 AND r._epoch BETWEEN 0 AND 9`],
+  ['approx_percentile_cont by airline', 'SELECT airline, approx_percentile_cont(demand_mbps, 0.95) AS p95 FROM aircraft WHERE demand_mbps > 0 GROUP BY airline ORDER BY p95 DESC LIMIT 10'],
+  ['FlexDB UDF st_point_in_bbox', 'SELECT COUNT(*) AS over_conus FROM aircraft WHERE _epoch = 30 AND st_point_in_bbox(latitude, longitude, 24, -125, 50, -66)'],
+  ['FlexDB UDF h3_parent (3M H3 rows)', 'SELECT h3_parent(h3_cell_id, 2) AS parent, SUM(demand_mbps) AS demand FROM demand WHERE demand_mbps > 0 GROUP BY parent ORDER BY demand DESC LIMIT 10'],
+  ['no time filter (all 60 epochs)', 'SELECT SUM(revenue_usd) AS revenue FROM revenue'],
+  ['time filter → epoch pruning (last 10)', `SELECT SUM(revenue_usd) AS revenue FROM revenue WHERE _epoch_start >= TIMESTAMP '${iso(start + 50 * 60)}'`],
+];
+
+$('status').textContent = 'running queries…';
+for (const [label, sql] of QUERIES) {
+  try {
+    engine.query(sql); // warm-up
+    const times = [];
+    for (let i = 0; i < 3; i++) { const t = performance.now(); engine.query(sql); times.push(performance.now() - t); }
+    const ms = times.sort((a, b) => a - b)[1];
+    const res = JSON.parse(engine.queryJson(sql, 3));
+    results.queries[label] = { ms, rows: res.rows, sample: res.data };
+    row('queries', [label, fmt(ms, 1), fmt(res.rows, 0), JSON.stringify(res.data).slice(0, 160)], ['', 'n', 'n', '']);
+  } catch (e) {
+    results.queries[label] = { error: String(e.message || e) };
+    row('queries', [label, 'ERROR', '', String(e.message || e).slice(0, 200)], ['', 'bad', '', 'bad']);
+  }
+}
+
+// ── 4. Checks ────────────────────────────────────────────────────────────────
+function check(name, ok, detail) {
+  results.checks[name] = { ok, detail };
+  row('checks', [ok ? 'PASS' : 'FAIL', name, detail], [ok ? 'ok' : 'bad', '', '']);
+}
+
+// a) Same table shape as FlexDB (schema from FlexSchema::to_arrow_schema)
+const cols = JSON.parse(engine.queryJson("SELECT table_name, column_name FROM information_schema.columns WHERE table_name IN ('revenue','aircraft','demand')", 100)).data;
+const colsOf = (t) => cols.filter((c) => c.table_name === t).map((c) => c.column_name).join(', ');
+check('FlexDB table shape', colsOf('revenue').startsWith('_entity_id') && colsOf('revenue').endsWith('_epoch, _epoch_start, _epoch_end'),
+  `revenue: ${colsOf('revenue')} | aircraft: ${colsOf('aircraft')} | demand: ${colsOf('demand')}`);
+
+// b) Epoch pruning: the scan only materialises epochs inside the time filter
+const plan = engine.explain(QUERIES.at(-1)[1]);
+const sizes = plan.match(/FlexScanExec: epochs=(\d+)/);
+check('epoch pruning (FlexDB extract_epoch_range)', sizes && Number(sizes[1]) === 10, `scan batches with filter: ${sizes?.[1]} of 60 epochs`);
+
+// c) Zero-copy view: Float32Array straight over wasm memory, same values SQL returns
+const view = engine.temporalF32View('revenue', 'revenue_usd', 5);
+const viaSql = JSON.parse(engine.queryJson('SELECT revenue_usd FROM revenue WHERE _epoch = 5 ORDER BY _entity_id LIMIT 5', 5)).data.map((r) => r.revenue_usd);
+const sameMem = view.buffer === exports.memory.buffer;
+const sameVals = viaSql.every((v, i) => Math.abs(v - view[i]) < 1e-3);
+check('zero-copy column view for GPU upload', sameMem && sameVals && view.length === 60000,
+  `view over wasm memory: ${sameMem}; length ${view.length}; first values ${Array.from(view.slice(0, 3)).map((v) => v.toFixed(2))} match SQL: ${sameVals}`);
+
+// d) FlexDB interop: Arrow IPC (FlexDB's /query response format) registers as a table
+const ipc = engine.query('SELECT airline, _epoch, SUM(revenue_usd) AS r FROM revenue GROUP BY airline, _epoch');
+const ipcRows = engine.registerArrowIpc('flexdb_result', ipc);
+const top = JSON.parse(engine.queryJson('SELECT airline, MAX(r) AS peak FROM flexdb_result GROUP BY airline ORDER BY peak DESC LIMIT 3', 3));
+check('Arrow IPC (FlexDB response) → table', ipcRows > 0 && top.rows === 3, `${fmt(ipc.byteLength / 1024)} KB IPC, ${ipcRows} rows registered; top: ${JSON.stringify(top.data)}`);
+
+row('engine', ['wasm memory after queries', `${fmt(engine.memoryBytes() / 1e6)} MB`]);
+results.engine.memoryBytes = engine.memoryBytes();
+$('status').textContent = 'done';
+$('status').className = 'ok';
+results.done = true;
+
+// ── Ad-hoc SQL box ───────────────────────────────────────────────────────────
+$('run').addEventListener('click', () => {
+  try {
+    const t = performance.now();
+    const res = JSON.parse(engine.queryJson($('sql').value, 50));
+    $('adhoc-ms').textContent = `${fmt(performance.now() - t, 1)} ms · ${res.rows} rows`;
+    $('adhoc').textContent = JSON.stringify(res.data, null, 1);
+  } catch (e) {
+    $('adhoc-ms').textContent = '';
+    $('adhoc').textContent = String(e.message || e);
+  }
+});
+</script>
+</body>
+</html>

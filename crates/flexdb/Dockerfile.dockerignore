@@ -1,0 +1,24 @@
+# Build context for crates/flexdb/Dockerfile. BuildKit reads this INSTEAD of the
+# repo-root .dockerignore because it is named after the Dockerfile and sits
+# beside it. Paths are relative to the CONTEXT ROOT (the repo root), not to this
+# file.
+#
+# Star-then-include: drop everything, then re-add the minimum. The whole of
+# crates/ is re-added because the cargo-chef planner stage runs `cargo metadata`
+# over the full workspace, which validates every member's declared targets — a
+# missing source file there is a hard error, not a warning.
+*
+!Cargo.toml
+!Cargo.lock
+!crates/
+
+# Re-exclude the bulk that lives inside crates/.
+**/target/
+**/docs/
+**/tests/
+**/.agents/
+**/.claude/
+**/.git/
+**/__pycache__/
+**/*.md
+**/*.log

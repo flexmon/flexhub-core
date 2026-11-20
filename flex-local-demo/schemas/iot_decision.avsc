@@ -1,0 +1,16 @@
+{
+  "type": "record",
+  "name": "Decision",
+  "namespace": "com.flex.demo.iot",
+  "doc": "Decision engine output (topic iot.decisions): one record per rule firing on an L2 window. Idempotent on (rule, storm_band, sensor_model, window_end).",
+  "fields": [
+    { "name": "rule",         "type": "string", "doc": "rapid_intensification | coverage_gap | low_battery." },
+    { "name": "action",       "type": "string", "doc": "increase_eye_coverage | redeploy_sensors | recall_sensors." },
+    { "name": "storm_band",   "type": "string" },
+    { "name": "sensor_model", "type": "string" },
+    { "name": "window_end",   "type": "long",   "doc": "win_end of the L2 window that fired the rule, epoch seconds." },
+    { "name": "value",        "type": "double", "doc": "Observed value of the rule's metric in that window." },
+    { "name": "reference",    "type": "double", "doc": "Value it was compared against (W(t-5) or a threshold)." },
+    { "name": "decided_at",   "type": "long",   "doc": "Wall-clock time the decision was emitted, epoch milliseconds." }
+  ]
+}

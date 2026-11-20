@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>FlexStream Pipeline Config Viewer</title>
+
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+
+    <!-- Cytoscape.js -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/cytoscape/3.28.1/cytoscape.min.js"></script>
+
+    <!-- Cytoscape dagre layout -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/dagre/0.8.5/dagre.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/cytoscape-dagre@2.5.0/cytoscape-dagre.min.js"></script>
+
+    <!-- js-yaml -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/js-yaml/4.1.0/js-yaml.min.js"></script>
+
+    <!-- Alpine.js -->
+    <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.13.5/dist/cdn.min.js"></script>
+
+    <!-- Custom styles -->
+    <link rel="stylesheet" href="css/styles.css">
+</head>
+<body class="bg-gray-50">
+    <div x-data="FlexViz.state" class="h-screen flex flex-col">
+        <!-- Header -->
+        <header class="bg-white shadow-sm border-b border-gray-200 px-6 py-4">
+            <div class="flex items-center justify-between">
+                <div class="flex items-center space-x-4">
+                    <h1 class="text-2xl font-bold text-gray-900">🔷 FlexStream Pipeline Config Viewer</h1>
+                </div>
+                <div class="flex items-center space-x-2">
+                    <button class="px-4 py-2 text-sm bg-gray-100 hover:bg-gray-200 rounded-md">
+                        ? Help
+                    </button>
+                </div>
+            </div>
+        </header>
+
+        <!-- Toolbar -->
+        <div class="bg-white border-b border-gray-200 px-6 py-3 flex items-center space-x-4">
+            <button id="btn-load" class="px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700">
+                📁 Load YAML
+            </button>
+            <button id="btn-view-full-yaml" class="px-4 py-2 bg-gray-600 text-white rounded-md hover:bg-gray-700" disabled>
+                📄 View Full YAML
+            </button>
+        </div>
+
+        <!-- Main content -->
+        <div class="flex-1 flex overflow-hidden">
+            <!-- Sidebar -->
+            <aside class="w-64 bg-white border-r border-gray-200 overflow-y-auto">
+                <div class="p-4">
+                    <h2 class="font-semibold text-gray-900 mb-3">Pipeline Info</h2>
+                    <div class="text-sm space-y-2" id="pipeline-info">
+                        <p class="text-gray-500">No pipeline loaded</p>
+                    </div>
+
+                    <div id="pipeline-details" class="hidden mt-4">
+                        <!-- Bootstrap section -->
+                        <div id="bootstrap-info" class="hidden mb-4 p-2 bg-purple-50 rounded">
+                            <!-- Bootstrap info will be populated here -->
+                        </div>
+
+                        <!-- State Tables section -->
+                        <div id="state-table-section" class="hidden mb-4">
+                            <h3 class="font-semibold text-gray-900 mb-2 text-sm">State Tables</h3>
+                            <div id="state-table-list" class="space-y-2">
+                                <!-- State table list will be populated here -->
+                            </div>
+                        </div>
+
+                        <h3 class="font-semibold text-gray-900 mb-2 text-sm">Sources</h3>
+                        <div id="source-list" class="space-y-1 mb-4">
+                            <!-- Source list will be populated here -->
+                        </div>
+
+                        <h3 class="font-semibold text-gray-900 mb-2 text-sm">Stages</h3>
+                        <div id="stage-list" class="space-y-1 mb-4">
+                            <!-- Stage list will be populated here -->
+                        </div>
+
+                        <h3 class="font-semibold text-gray-900 mb-2 text-sm">Outputs</h3>
+                        <div id="output-list" class="space-y-1">
+                            <!-- Output list will be populated here -->
+                        </div>
+                    </div>
+                </div>
+            </aside>
+
+            <!-- Visualization canvas -->
+            <main class="flex-1 relative bg-gray-50">
+                <div id="cy" class="w-full h-full"></div>
+                <div id="empty-state" class="absolute inset-0 flex items-center justify-center">
+                    <div class="text-center text-gray-500">
+                        <p class="text-lg mb-2">No pipeline loaded</p>
+                        <p class="text-sm">Click "Load YAML" to get started</p>
+                    </div>
+                </div>
+            </main>
+        </div>
+
+        <!-- Details panel (slides up from bottom) -->
+        <div id="details-panel" class="hidden bg-white border-t-2 border-gray-300 shadow-lg max-h-80 overflow-y-auto">
+            <div class="p-6">
+                <div class="flex items-start justify-between mb-4">
+                    <div class="flex items-center space-x-3">
+                        <span id="detail-icon" class="text-3xl"></span>
+                        <div>
+                            <h3 id="detail-title" class="text-lg font-bold text-gray-900"></h3>
+                            <p id="detail-description" class="text-sm text-gray-600"></p>
+                        </div>
+                    </div>
+                    <button id="btn-close-details" class="text-gray-400 hover:text-gray-600">
+                        <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
+                        </svg>
+                    </button>
+                </div>
+
+                <div id="detail-content" class="space-y-4">
+                    <!-- Details content will be populated here -->
+                </div>
+
+                <div class="mt-6 flex space-x-3">
+                    <button id="btn-view-raw" class="px-4 py-2 bg-gray-200 text-gray-700 rounded-md hover:bg-gray-300">
+                        View Raw YAML
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Error Modal -->
+    <div id="error-modal" class="hidden fixed inset-0 bg-black bg-opacity-50 z-50 flex items-center justify-center">
+      <div class="bg-white rounded-lg shadow-xl max-w-lg w-full">
+        <div class="p-6">
+          <div class="flex items-start space-x-3">
+            <div class="flex-shrink-0">
+              <svg class="w-10 h-10 text-red-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"></path>
+              </svg>
+            </div>
+            <div class="flex-1">
+              <h3 id="error-title" class="text-lg font-bold text-gray-900 mb-2"></h3>
+              <p id="error-message" class="text-sm text-gray-700 mb-2"></p>
+              <details class="text-xs text-gray-600">
+                <summary class="cursor-pointer hover:text-gray-800">Show details</summary>
+                <pre id="error-details" class="mt-2 p-2 bg-gray-100 rounded overflow-x-auto"></pre>
+              </details>
+            </div>
+          </div>
+          <div class="mt-4 flex justify-end">
+            <button id="btn-close-error" class="px-4 py-2 bg-gray-600 text-white rounded-md hover:bg-gray-700">
+              Close
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Hidden file input -->
+    <input type="file" id="file-input" accept=".yaml,.yml" class="hidden">
+
+    <!-- Drag-drop overlay -->
+    <div id="drop-overlay" class="hidden fixed inset-0 bg-blue-500 bg-opacity-20 backdrop-blur-sm z-50 flex items-center justify-center">
+      <div class="bg-white rounded-lg shadow-2xl p-8 text-center">
+        <div class="text-6xl mb-4">📁</div>
+        <h2 class="text-2xl font-bold text-gray-900 mb-2">Drop YAML file here</h2>
+        <p class="text-gray-600">Release to load pipeline configuration</p>
+      </div>
+    </div>
+
+    <!-- Stage Editor Modal -->
+    <div id="editor-modal" class="hidden fixed inset-0 bg-black bg-opacity-50 z-50 flex items-center justify-center">
+      <div class="bg-white rounded-lg shadow-xl max-w-2xl w-full max-h-[80vh] overflow-y-auto">
+        <div class="p-6">
+          <div class="flex items-center justify-between mb-4">
+            <h2 class="text-xl font-bold text-gray-900">Edit Stage: <span id="editor-stage-name"></span></h2>
+            <button id="btn-close-editor" class="text-gray-400 hover:text-gray-600">
+              <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
+              </svg>
+            </button>
+          </div>
+
+          <form id="editor-form" class="space-y-4">
+            <div id="editor-fields">
+              <!-- Form fields will be generated here -->
+            </div>
+
+            <div class="flex justify-end space-x-3 pt-4 border-t">
+              <button type="button" id="btn-cancel-editor" class="px-4 py-2 bg-gray-200 text-gray-700 rounded-md hover:bg-gray-300">
+                Cancel
+              </button>
+              <button type="submit" class="px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700">
+                Apply Changes
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </div>
+
+    <!-- Full YAML Modal -->
+    <div id="full-yaml-modal" class="hidden fixed inset-0 bg-black bg-opacity-50 z-50 flex items-center justify-center p-4">
+      <div class="bg-white rounded-lg shadow-xl max-w-4xl w-full max-h-[90vh] flex flex-col">
+        <div class="p-4 border-b border-gray-200 flex items-center justify-between">
+          <h3 class="text-lg font-bold text-gray-900">Full Pipeline YAML</h3>
+          <button id="btn-close-full-yaml" class="text-gray-400 hover:text-gray-600">
+            <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
+            </svg>
+          </button>
+        </div>
+        <div class="flex-1 overflow-auto p-4">
+          <pre id="full-yaml-content" class="text-xs font-mono bg-gray-50 p-4 rounded border border-gray-200"></pre>
+        </div>
+        <div class="p-4 border-t border-gray-200 flex justify-end">
+          <button id="btn-copy-yaml" class="px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700">
+            📋 Copy to Clipboard
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Loading overlay -->
+    <div id="loading-overlay" class="hidden fixed inset-0 bg-white bg-opacity-90 z-50 flex items-center justify-center">
+      <div class="text-center">
+        <div class="inline-block animate-spin rounded-full h-16 w-16 border-b-4 border-blue-600 mb-4"></div>
+        <p id="loading-message" class="text-lg text-gray-700 font-medium">Loading pipeline...</p>
+      </div>
+    </div>
+
+    <!-- Stage definitions (core FlexStream stages) -->
+    <script src="js/stage-definitions.js?v=20260924-2"></script>
+
+    <!-- Custom stage definitions (optional - organization-specific extensions)
+         If this file is missing, visualizer still works with core stages only.
+         Copy custom-stages.js from the private overlay repo to add overlay-specific stages. -->
+    <script src="js/custom-stages.js" onerror="console.log('ℹ️ No custom-stages.js - using core stages only')"></script>
+
+    <!-- IMPORTANT: app.js must load BEFORE modules to create FlexViz namespace -->
+    <script src="js/app.js?v=20260923-2"></script>
+
+    <!-- Parser module -->
+    <script src="js/parser.js?v=20260924-2"></script>
+
+    <!-- Cytoscape setup -->
+    <script src="js/cytoscape-setup.js?v=20260923-4"></script>
+
+    <!-- Visualizer: Lanes view -->
+    <script src="js/visualizer-lanes.js"></script>
+
+    <!-- Visualizer: Graph view -->
+    <script src="js/visualizer-graph.js"></script>
+
+    <!-- File loader -->
+    <script src="js/file-loader.js"></script>
+
+    <!-- UI: Sidebar -->
+    <script src="js/ui-sidebar.js?v=20260923-4"></script>
+
+    <!-- UI: Details panel -->
+    <script src="js/ui-details-panel.js"></script>
+
+    <!-- Editor -->
+    <script src="js/editor.js"></script>
+
+    <!-- Exporter -->
+    <script src="js/exporter.js"></script>
+
+    <!-- Error handler -->
+    <script src="js/error-handler.js"></script>
+</body>
+</html>

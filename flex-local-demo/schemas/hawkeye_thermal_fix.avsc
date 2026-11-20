@@ -1,0 +1,27 @@
+{
+  "type": "record",
+  "name": "ThermalFix",
+  "namespace": "com.flex.demo.hawkeye",
+  "doc": "HawkEye (SIMULATED) triangulated heat source, topic hawkeye.thermal.fixes: one record per fix per 1-second slot, written by the hawkeye_fixes FlexStream job (thermal_triangulate, outputs: [fixes]). Field names match the stage's output columns; the loopback encoder maps them by name. h3_cell_id is cast to long (Avro has no unsigned 64-bit type; the bit pattern is the H3 index).",
+  "fields": [
+    { "name": "event_ts",       "type": "long",   "doc": "Slot start, epoch seconds." },
+    { "name": "lat",            "type": "double" },
+    { "name": "lon",            "type": "double" },
+    { "name": "height_m",       "type": "double", "doc": "Estimated height above the ground." },
+    { "name": "height_sigma_m", "type": "double" },
+    { "name": "err_major_m",    "type": "double", "doc": "Horizontal 1-sigma error ellipse: semi-major axis." },
+    { "name": "err_minor_m",    "type": "double" },
+    { "name": "err_angle_deg",  "type": "double", "doc": "Major axis, degrees clockwise from north." },
+    { "name": "views",          "type": "int",    "doc": "Distinct drones whose rays support the fix." },
+    { "name": "residual_m",     "type": "double", "doc": "RMS miss distance of the supporting rays." },
+    { "name": "intensity_c",    "type": "double", "doc": "Mean apparent contrast of the supporting peaks." },
+    { "name": "heat_power",     "type": "double", "doc": "Contrast x area estimate, deg C m^2." },
+    { "name": "delta_t_c",      "type": "double", "doc": "heat_power over the class's nominal area." },
+    { "name": "class",          "type": "string", "doc": "person | vehicle | train | fire | rooftop | unknown." },
+    { "name": "class_id",       "type": "int" },
+    { "name": "anomaly",        "type": "double", "doc": "Anomaly score 0..1." },
+    { "name": "anomaly_reason", "type": "string", "doc": "Comma-joined: zone:<name>, stationary:<name>, fire, hot_spot, crowd, unclassified; empty if none." },
+    { "name": "dwell_s",        "type": "double", "doc": "Seconds a fix has stayed put here." },
+    { "name": "h3_cell_id",     "type": "long",   "doc": "H3 level-12 cell of the fix." }
+  ]
+}

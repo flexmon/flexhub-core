@@ -1,0 +1,101 @@
+# flex-local-demo — Skywatch writer: skywatch_tracks (SIMULATION; SKYWATCH-PLAN.md §8).
+#
+# The located threats (skywatch.tracks, from skywatch_locate) as a GeoFlex (GFB)
+# streaming dataset: one entry per track per 1-second epoch, in 10-second files —
+# short files keep the globe within ≈ 10 s of the fusion.
+#
+#   avro_decode(skywatch.tracks) -> expression (alt_ft) -> window_assign (1 s, per track)
+#     -> window_flush -> GFB
+name: skywatch_tracks
+version: 1
+
+auth:
+  username_env: KAFKA_SVC_USER
+  password_secret: KAFKA_SVC_PASSWORD
+  password_env: KAFKA_SVC_PASSWORD
+
+source:
+  type: kafka
+  env: DEV
+  topic_id: skywatch.tracks
+  topic_name: skywatch.tracks
+  format: avro
+  consumer_group: skywatch_tracks-cg
+  startup_mode: latest-offset
+  event_watermark: event_ts
+
+stages:
+  # GeoFlex altitude is in feet.
+  - type: expression
+    columns:
+      - { column: alt_ft, expr: "alt_m * 3.28084" }
+  - type: window_assign
+    window:
+      type: tumbling
+      size: 1s
+      timestamp_field: event_ts
+      watermark_tolerance: 1s   # a slot's rows arrive together
+      group_by: [track_id]
+    aggregations:
+      - { column: lat,              function: last, output: lat }
+      - { column: lon,              function: last, output: lon }
+      - { column: alt_ft,           function: last, output: alt_ft }
+      - { column: sim_ts,           function: last, output: sim_ts }
+      - { column: sigma_m,          function: last, output: sigma_m }
+      - { column: speed_kmh,        function: last, output: speed_kmh }
+      - { column: heading_deg,      function: last, output: heading_deg }
+      - { column: class,            function: last, output: class }
+      - { column: class_id,         function: last, output: class_id }
+      - { column: state,            function: last, output: state }
+      - { column: state_id,         function: last, output: state_id }
+      - { column: sensors,          function: last, output: sensors }
+      - { column: fixes,            function: last, output: fixes }
+      - { column: age_s,            function: last, output: age_s }
+      - { column: f0_hz,            function: last, output: f0_hz }
+      - { column: predicted_target, function: last, output: predicted_target }
+      - { column: eta_s,            function: last, output: eta_s }
+      - { column: track_hue,        function: last, output: track_hue }
+      - { column: event_ts,         function: last, output: event_ts }
+  - type: window_flush
+
+output:
+  format: gfb
+  gcs_bucket: /data/flexout/skywatch_tracks/
+  compress: gzip
+  shard_format: shd4
+  merge_partitions: true
+  shard_period: 10s                        # one file per 10 s ...
+  epoch_interval: 1s                       # ... of ten 1-second epochs
+  flush_mode: on_close
+  allowed_lateness: 1s
+  entity_key: track_id
+  geometry:
+    type: point
+    has_altitude: true
+    geom_is_temporal: true
+    position_columns: { lon: lon, lat: lat, alt: alt_ft }
+  manifest:
+    live_ttl: "6h"
+    merged_interval: "1h"
+    merged_ttl: "24h"
+  # class and predicted_target are static per file (10 s): the globe's bar charts
+  # group by static columns. A track's class or target can still change file to file.
+  static_columns:
+    - { name: track_id,         type: enum32 }
+    - { name: class,            type: enum32 }
+    - { name: predicted_target, type: enum32 }
+  temporal_columns:
+    - { name: class_id,         type: int32 }
+    - { name: state,            type: enum32 }
+    - { name: state_id,         type: int32 }
+    - { name: sim_ts,           type: float64 }
+    - { name: sigma_m,          type: float64 }
+    - { name: speed_kmh,        type: float64 }
+    - { name: heading_deg,      type: float64 }
+    - { name: sensors,          type: int32 }
+    - { name: fixes,            type: int32 }
+    - { name: age_s,            type: float64 }
+    - { name: f0_hz,            type: float64 }
+    - { name: eta_s,            type: float64 }
+    - { name: track_hue,        type: int32 }
+    - { name: event_ts,         type: int64 }

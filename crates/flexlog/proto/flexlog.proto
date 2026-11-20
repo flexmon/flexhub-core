@@ -1,0 +1,122 @@
+syntax = "proto3";
+
+package flexlog;
+
+// FlexLog Receiver — gRPC service for accepting Arrow IPC batches
+// from remote FlexLog Agents. This runs inside FlexStream as a source.
+service FlexLogReceiver {
+  // Ship a stream of Arrow IPC batches from agent → receiver.
+  // The server responds with ACKs for each successfully received batch.
+  rpc StreamBatches(stream BatchEnvelope) returns (stream BatchAck);
+
+  // Single-shot batch delivery (for simpler deployments or retries).
+  rpc SendBatch(BatchEnvelope) returns (BatchAck);
+
+  // Health check / capability discovery.
+  rpc Handshake(HandshakeRequest) returns (HandshakeResponse);
+}
+
+// A single Arrow IPC batch wrapped with delivery metadata.
+message BatchEnvelope {
+  // Pipeline name (matches FlexLog manifest pipeline field).
+  string pipeline = 1;
+
+  // Monotonic sequence number from the WAL.
+  uint64 sequence = 2;
+
+  // Timestamp (nanoseconds since epoch) of when this batch was created.
+  int64 timestamp_ns = 3;
+
+  // Number of log rows in this batch.
+  uint32 row_count = 4;
+
+  // Compression codec: "none", "zstd", "gzip".
+  string compression = 5;
+
+  // The Arrow IPC file bytes (optionally compressed).
+  bytes arrow_ipc = 6;
+
+  // Agent identity (for multi-agent deployments).
+  string agent_id = 7;
+}
+
+// ACK response from the receiver.
+message BatchAck {
+  // Sequence number being acknowledged.
+  uint64 sequence = 1;
+
+  // Whether the batch was accepted.
+  bool accepted = 2;
+
+  // Error message if not accepted.
+  string error = 3;
+}
+
+// Handshake request from the agent.
+message HandshakeRequest {
+  // Agent identifier.
+  string agent_id = 1;
+
+  // Pipeline name.
+  string pipeline = 2;
+
+  // Agent version.
+  string version = 3;
+
+  // Capabilities the agent supports.
+  repeated string capabilities = 4;
+}
+
+// Handshake response from the receiver.
+message HandshakeResponse {
+  // Whether the receiver accepted the agent.
+  bool accepted = 1;
+
+  // The highest sequence the receiver has already processed for this agent.
+  // Used for resumption: agent can skip WAL segments up to this sequence.
+  uint64 last_acked_sequence = 2;
+
+  // Receiver version.
+  string version = 3;
+
+  // Preferred compression codec.
+  string preferred_compression = 4;
+}
+
+// ------------------------------------------------------------------
+// FlexLog Diagnostic Service (Live Tailing)
+// ------------------------------------------------------------------
+
+// Live diagnostic gRPC service designed for Dual-Tier Tailing.
+// Implemented on both FlexLog Agents (edge peer-to-peer) and 
+// FlexStream deployments (centralized collector).
+service FlexLogDiagnostic {
+  // Initiates a server-routed, client-evaluated live log tail.
+  rpc TailLogs(TailRequest) returns (stream TailResponse);
+}
+
+// Request to tail logs. STRICTLY FORBIDDEN from including regex 
+// payloads or free-text search filters to protect server CPU.
+message TailRequest {
+  // Required: Specific pipeline to tail (e.g. "syslog", "app-events")
+  string pipeline = 1;
+  
+  // Optional: Key-value metadata routing tags (e.g. {"col_app": "payment-service"})
+  // The server only performs fast boolean equality matching on these.
+  map<string, string> match_labels = 2;
+  
+  // Number of historic Arrow IPC batches to dump before streaming live.
+  uint32 lookback_batches = 3;
+}
+
+// Response streaming raw Arrow IPC blocks for client-side evaluation.
+message TailResponse {
+  // The raw Arrow IPC file bytes representing the chunk of logs.
+  bytes arrow_ipc = 1;
+  
+  // Number of rows present in this batch.
+  uint32 row_count = 2;
+  
+  // Compression codec: "none", "zstd", "gzip".
+  string compression = 3;
+}

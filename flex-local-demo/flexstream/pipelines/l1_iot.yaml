@@ -1,0 +1,174 @@
+# flex-local-demo — Level 1 (L1) pipeline: l1_iot.
+#
+# An L1 job keeps the FULL FIDELITY of the produced stream: it flattens the nested
+# Avro schema into a wide table and computes stateful delta and derived fields —
+# every record is kept. The output is a GeoFlex (GFB) dataset:
+#
+#   geometry  each sensor's position: longitude, latitude, altitude (feet)
+#   columns   what the sensor is doing and measuring at that position
+#
+#   avro_decode(source) -> column_select -> lag (delta) -> expression (derived)
+#     -> window_assign (10 s tumbling, per sensor) -> window_flush
+#     -> { GFB shards, Kafka loopback }
+#
+# Why a 10-second window in an L1 job: GFB is an entity × epoch grid — one value
+# per sensor per epoch. The producer emits exactly one report per sensor per
+# 10 seconds (each sensor at a fixed second within the interval), so a 10 s
+# tumbling window per sensor assigns every record to its epoch by event time
+# and carries it through unchanged (`last` of each field). `samples` and
+# `hurricane_force` are summed rather than taken last, so their totals stay exact
+# even if two reports ever land in the same epoch. FlexStream assembles six
+# 10-second epochs into each 1-minute GFB file: six entries per sensor per file.
+#
+# Kafka connection comes from env (EnvKafkaAuthProvider):
+#   KAFKA_BOOTSTRAP_SERVERS, KAFKA_SECURITY_PROTOCOL=PLAINTEXT, KAFKA_SCHEMA_REGISTRY_URL
+# The pipeline name is also the dataset name: FlexStream names the manifest and
+# shard files after it (l1_iot.manifest.json, l1_iot-w<epoch>.shd4).
+name: l1_iot
+version: 1
+
+# Required by the config schema. For the local PLAINTEXT demo the resolved
+# username/password are unused (EnvKafkaAuthProvider connects via KAFKA_* env
+# vars), but resolution must still succeed — the named env vars are set to dummy
+# values in docker-compose.yml.
+auth:
+  username_env: KAFKA_SVC_USER
+  password_secret: KAFKA_SVC_PASSWORD
+  password_env: KAFKA_SVC_PASSWORD
+
+source:
+  type: kafka
+  env: DEV
+  topic_id: iot.telemetry        # topic to subscribe
+  topic_name: iot.telemetry      # -> schema subject "iot.telemetry-value"
+  format: avro
+  consumer_group: l1_iot-cg
+  startup_mode: earliest-offset
+  event_watermark: event_ts
+
+stages:
+  # Flatten: keep every scalar field of the decoded Avro envelope (drops only the
+  # nested sensors[] housekeeping array).
+  - type: column_select
+    columns: [sensor_id, launch_site, sensor_model, firmware,
+              lat, lng, alt_ft, heading_deg, mission_state,
+              storm_category, storm_band, range_to_eye_km, bearing_from_eye_deg,
+              sea_level_pressure_hpa, wind_speed_ms, wind_dir_deg, air_temp_c,
+              rel_humidity_pct, rain_rate_mmh, battery_pct, samples_total, event_ts]
+
+  # STATEFUL delta: per-sensor lag turns the cumulative `samples_total` counter
+  # (which resets to 0 when a sensor reboots) into an aggregatable per-record
+  # `samples`. floor_at_zero keeps a reboot from producing a negative delta.
+  # state_ttl (seconds) bounds the state of sensors that stop reporting.
+  # Output is Int64.
+  - type: lag
+    key: [sensor_id]
+    floor_at_zero: true
+    state_ttl: 1200
+    columns:
+      - { source: samples_total, output: samples }
+
+  # Derived field. `expression` (not `derive`): its evaluator supports float
+  # literals and IF(); `derive` does integer-literal arithmetic only.
+  #   hurricane_force — 1.0 when the sensor measures hurricane-force wind
+  #                     (>= 33 m/s, 64 kt); SUM(hurricane_force) counts those
+  #                     readings in L2 windows.
+  - type: expression
+    columns:
+      - { column: hurricane_force, expr: "IF(wind_speed_ms >= 33, 1.0, 0.0)" }
+
+  # Align records to the 10-second epoch grid, one row per sensor per epoch.
+  # Identity and state columns are the group key; every other field is carried
+  # through.
+  - type: window_assign
+    window:
+      type: tumbling
+      size: 10s
+      timestamp_field: event_ts
+      watermark_tolerance: 5s
+      group_by: [sensor_id, launch_site, sensor_model, firmware, mission_state, storm_band]
+    aggregations:
+      - { column: lat,                    function: last, output: lat }
+      - { column: lng,                    function: last, output: lng }
+      - { column: alt_ft,                 function: last, output: alt_ft }
+      - { column: heading_deg,            function: last, output: heading_deg }
+      - { column: storm_category,         function: last, output: storm_category }
+      - { column: range_to_eye_km,        function: last, output: range_to_eye_km }
+      - { column: bearing_from_eye_deg,   function: last, output: bearing_from_eye_deg }
+      - { column: sea_level_pressure_hpa, function: last, output: sea_level_pressure_hpa }
+      - { column: wind_speed_ms,          function: last, output: wind_speed_ms }
+      - { column: wind_dir_deg,           function: last, output: wind_dir_deg }
+      - { column: air_temp_c,             function: last, output: air_temp_c }
+      - { column: rel_humidity_pct,       function: last, output: rel_humidity_pct }
+      - { column: rain_rate_mmh,          function: last, output: rain_rate_mmh }
+      - { column: battery_pct,            function: last, output: battery_pct }
+      - { column: samples_total,          function: last, output: samples_total }
+      - { column: event_ts,               function: last, output: event_ts }
+      - { column: samples,                function: sum,  output: samples }
+      - { column: hurricane_force,        function: sum,  output: hurricane_force }
+  - type: window_flush
+
+# Kafka loopback: republish every L1 row for downstream consumers (the L2 job).
+# Keyed by sensor_id so each sensor's records stay ordered within a partition.
+loopback:
+  - env: DEV
+    topic_id: iot.telemetry.l1
+    topic_name: iot.telemetry.l1                # -> subject "iot.telemetry.l1-value"
+    format: avro
+    avro_schema_path: /etc/flexstream/schemas/iot_l1.avsc
+    key_column: sensor_id
+    compression: lz4
+    # Producer queue cap. The client default (1 GB) lets a burst grow the queue
+    # past the container's memory limit. 128 MiB still absorbs ~20 s of broker
+    # stall at 1M records/min; beyond that the loopback drops records (it does
+    # not apply backpressure), so a drop shows as a "queue full" warning.
+    buffer_memory_bytes: 134217728
+
+output:
+  format: gfb
+  gcs_bucket: /data/flexout/l1_iot/          # non-gs:// path => local filesystem
+  compress: gzip
+  shard_format: shd4                         # SHD4 shards (uncompressed Arrow buffers; the default)
+  merge_partitions: true
+  shard_period: 60s                          # one file per minute ...
+  epoch_interval: 10s                        # ... of six 10-second epochs
+  flush_mode: on_close
+  allowed_lateness: 10s
+  entity_key: sensor_id
+  # The sensor's position is the dataset's only geometry. FlexDB exposes it as
+  # the longitude, latitude and altitude columns; altitude is in feet, the
+  # GeoFlex altitude unit.
+  geometry:
+    type: point
+    has_altitude: true
+    geom_is_temporal: true
+    position_columns: { lon: lng, lat: lat, alt: alt_ft }
+  manifest:
+    live_ttl: "168h"      # 7 days — keeps shards queryable well after the producer stops
+    merged_interval: "1h"
+    merged_ttl: "720h"    # 30 days
+  static_columns:
+    # The entity key, declared so the manifest types it: with more than 65,535
+    # sensors the encoder writes a 32-bit dictionary, which readers must expect.
+    - { name: sensor_id,    type: enum32 }
+    - { name: launch_site,  type: enum32 }
+    - { name: sensor_model, type: enum32 }
+    - { name: firmware,     type: enum32 }
+  temporal_columns:
+    - { name: mission_state,          type: enum32 }
+    - { name: storm_band,             type: enum32 }
+    - { name: storm_category,         type: int64 }
+    - { name: heading_deg,            type: float64 }
+    - { name: range_to_eye_km,        type: float64 }
+    - { name: bearing_from_eye_deg,   type: float64 }
+    - { name: sea_level_pressure_hpa, type: float64 }
+    - { name: wind_speed_ms,          type: float64 }
+    - { name: wind_dir_deg,           type: float64 }
+    - { name: air_temp_c,             type: float64 }
+    - { name: rel_humidity_pct,       type: float64 }
+    - { name: rain_rate_mmh,          type: float64 }
+    - { name: battery_pct,            type: float64 }
+    - { name: samples_total,          type: int64 }
+    - { name: samples,                type: int64 }
+    - { name: hurricane_force,        type: float64 }
+    - { name: event_ts,               type: int64 }

@@ -1,0 +1,13 @@
+{
+  "name": "flexdb-wasm-browser-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "smoke": "node smoke.mjs",
+    "threads": "node threads.mjs",
+    "bench:threads": "node threads-bench.mjs"
+  },
+  "devDependencies": {
+    "puppeteer-core": "^23.0.0"
+  }
+}

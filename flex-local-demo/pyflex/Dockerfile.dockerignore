@@ -1,0 +1,22 @@
+# Build context for flex-local-demo/pyflex/Dockerfile. BuildKit reads this
+# INSTEAD of the repo-root .dockerignore. Paths are relative to the CONTEXT ROOT
+# (the repo root), not to this file.
+#
+# The whole crates/ tree is re-admitted because the cargo-chef planner runs
+# `cargo metadata` over the workspace, which validates every member's declared
+# targets — omitting a member makes the plan step fail, not merely skip it.
+*
+!Cargo.toml
+!Cargo.lock
+!crates/
+!flex-local-demo/pyflex/scripts/
+
+**/target/
+**/docs/
+**/tests/
+**/testdata/
+**/.agents/
+**/.claude/
+**/.fastembed_cache/
+**/__pycache__/
+**/*.md

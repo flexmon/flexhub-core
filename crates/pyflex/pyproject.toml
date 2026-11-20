@@ -1,0 +1,14 @@
+[build-system]
+requires = ["maturin>=1.5"]
+build-backend = "maturin"
+
+[project]
+name = "pyflex"
+version = "0.1.0"
+description = "Zero-copy Python SDK for *Flex binary formats (MFB, GFB, H3F)"
+requires-python = ">=3.9"
+dependencies = ["polars>=1.0", "pyarrow>=15.0"]
+
+[tool.maturin]
+features = ["pyo3/extension-module"]
+python-source = "python"

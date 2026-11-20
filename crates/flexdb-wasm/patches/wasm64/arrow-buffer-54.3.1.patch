@@ -1,0 +1,13 @@
+--- a/src/alloc/alignment.rs	2026-10-09 21:49:12
++++ b/src/alloc/alignment.rs	2026-10-09 21:49:12
+@@ -86,6 +86,10 @@
+ #[cfg(target_arch = "wasm32")]
+ pub const ALIGNMENT: usize = 1 << 6;
+ 
++/// Same as wasm32: wasm exposes no cache line size; 64 bytes matches SIMD widths.
++#[cfg(target_arch = "wasm64")]
++pub const ALIGNMENT: usize = 1 << 6;
++
+ // Same as v6 and v7.
+ // List goes like that:
+ // Cortex A, M, R, ARM v7, v7-M, Krait and NeoverseN uses this size.

@@ -1,0 +1,414 @@
+# flex-local-demo — laptop-runnable flex ecosystem demo.
+# Phase 1 wires Redpanda (Kafka API + built-in Confluent-compatible Schema
+# Registry). Producer / flexstream / flexdb / pyflex services are added in later
+# phases. Start with:  make up   (or: docker compose up -d redpanda)
+name: flex-local-demo
+
+networks:
+  flexnet:
+    driver: bridge
+
+services:
+  # ── Redpanda: Kafka broker + Schema Registry in one thin container ──────────
+  redpanda:
+    image: ${REDPANDA_TAG}
+    container_name: flex-redpanda
+    command:
+      - redpanda
+      - start
+      - --overprovisioned
+      - --smp=1
+      - --memory=${REDPANDA_SEASTAR_MEMORY}
+      - --reserve-memory=0M
+      - --node-id=0
+      - --check=false
+      # Dual Kafka listeners: INTERNAL for compose services, EXTERNAL for host.
+      - --kafka-addr=INTERNAL://0.0.0.0:9092,EXTERNAL://0.0.0.0:19092
+      - --advertise-kafka-addr=INTERNAL://redpanda:9092,EXTERNAL://localhost:${HOST_KAFKA_PORT}
+      - --rpc-addr=redpanda:33145
+      - --advertise-rpc-addr=redpanda:33145
+      # Schema Registry (Confluent-compatible) on 8081.
+      - --schema-registry-addr=0.0.0.0:8081
+    ports:
+      - "${HOST_KAFKA_PORT}:19092"   # Kafka (host clients: localhost:19092)
+      - "${HOST_SR_PORT}:8081"       # Schema Registry (host: localhost:18081)
+      - "${HOST_ADMIN_PORT}:9644"    # Admin API / metrics
+    networks: [flexnet]
+    volumes:
+      - redpanda-data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 15s
+    mem_limit: ${MEM_REDPANDA}
+
+  # ── Producer: hierarchical Avro IoT telemetry generator (Rust) ──────────────
+
+  producer:
+    build:
+      context: ..                                   # repo root (flexhub-core)
+      dockerfile: flex-local-demo/producer/Dockerfile
+      args:
+        # Thin LTO: fat LTO needs more than the ~8 GB a stock Docker Desktop VM
+        # gives rustc and gets the link step SIGKILLed.
+        CARGO_PROFILE_RELEASE_LTO: thin
+        CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    image: ${IMAGE_PREFIX}flex-demo-producer:${IMAGE_TAG}
+    container_name: flex-producer
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    command:
+      - --bootstrap=${KAFKA_BOOTSTRAP}
+      - --registry=${SCHEMA_REGISTRY}
+      - --topic=${TOPIC}
+      - --report-interval-secs=${REPORT_INTERVAL_SECS}
+      - --devices=${DEVICES}
+      - --storm-transit-minutes=${STORM_TRANSIT_MINUTES}
+      - --sensors-per=${SENSORS_PER}
+      - --max-bytes=${MAX_PRODUCE_BYTES}
+    environment:
+      RUST_LOG: info
+    networks: [flexnet]
+    restart: "no"
+    mem_limit: ${MEM_PRODUCER}
+
+  # ── HawkEye producer: the simulated thermal-sensor drone swarm (HAWKEYE-README.md) ─
+  # Same image, other scenario; `make hawkeye-produce`. Streams drone telemetry,
+  # thermal readings and ground truth to the hawkeye.* topics, 1 Hz per drone.
+
+  hawkeye-producer:
+    image: ${IMAGE_PREFIX}flex-demo-producer:${IMAGE_TAG}
+    container_name: flex-hawkeye-producer
+    profiles: [hawkeye]
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    command:
+      - --scenario=hawkeye
+      - --bootstrap=${KAFKA_BOOTSTRAP}
+      - --registry=${SCHEMA_REGISTRY}
+      - --hawkeye-drones=${HAWKEYE_DRONES}
+      - --hawkeye-people=${HAWKEYE_PEOPLE}
+      - --hawkeye-vehicles=${HAWKEYE_VEHICLES}
+      - --hawkeye-cycle-minutes=${HAWKEYE_CYCLE_MINUTES}
+      - --hawkeye-start-hour=${HAWKEYE_START_HOUR}
+      - --max-bytes=${HAWKEYE_MAX_PRODUCE_BYTES}
+    environment:
+      RUST_LOG: info
+    networks: [flexnet]
+    restart: "no"
+    mem_limit: ${MEM_HAWKEYE_PRODUCER}
+
+  # ── Skywatch producer: the simulated acoustic drone-detection network (SKYWATCH-README.md)
+  # Same image, other scenario; `make skywatch-produce`. Streams the sensors'
+  # detections, heartbeats and ground truth to the skywatch.* topics.
+
+  skywatch-producer:
+    image: ${IMAGE_PREFIX}flex-demo-producer:${IMAGE_TAG}
+    container_name: flex-skywatch-producer
+    profiles: [skywatch]
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    command:
+      - --scenario=skywatch
+      - --bootstrap=${KAFKA_BOOTSTRAP}
+      - --registry=${SCHEMA_REGISTRY}
+      - --skywatch-threats=${SKYWATCH_THREATS}
+      - --skywatch-compression=${SKYWATCH_COMPRESSION}
+      - --skywatch-wave-hours=${SKYWATCH_WAVE_HOURS}
+      - --skywatch-start-minutes=${SKYWATCH_START_MINUTES}
+      - --max-bytes=${SKYWATCH_MAX_PRODUCE_BYTES}
+    environment:
+      RUST_LOG: info
+    networks: [flexnet]
+    restart: "no"
+    mem_limit: ${MEM_SKYWATCH_PRODUCER}
+
+  # ── Skywatch: L2 skywatch_locate (detections -> acoustic_locate -> skywatch.tracks + skywatch.contacts) ─
+  flexstream-skywatch-locate:
+    image: ${IMAGE_PREFIX}flexstream:${IMAGE_TAG}
+    container_name: flex-flexstream-skywatch-locate
+    profiles: [skywatch]
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    command: ["--config", "/etc/flexstream/pipelines/skywatch_locate.yaml"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      KAFKA_SECURITY_PROTOCOL: PLAINTEXT
+      KAFKA_SCHEMA_REGISTRY_URL: http://redpanda:8081
+      KAFKA_SVC_USER: demo
+      KAFKA_SVC_PASSWORD: demo
+      RUST_LOG: info
+    volumes:
+      - ./flexstream/pipelines:/etc/flexstream/pipelines:ro
+      - ./schemas:/etc/flexstream/schemas:ro
+      - ./skywatch:/etc/flexstream/skywatch:ro      # targets.geojson
+      - ./data/flexout:/data/flexout
+    networks: [flexnet]
+    mem_limit: ${MEM_FLEXSTREAM_SKYWATCH_LOCATE}
+
+  # ── Skywatch: skywatch_tracks (skywatch.tracks -> 1 s epochs -> GFB) ─
+  flexstream-skywatch-tracks:
+    image: ${IMAGE_PREFIX}flexstream:${IMAGE_TAG}
+    container_name: flex-flexstream-skywatch-tracks
+    profiles: [skywatch]
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    command: ["--config", "/etc/flexstream/pipelines/skywatch_tracks.yaml"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      KAFKA_SECURITY_PROTOCOL: PLAINTEXT
+      KAFKA_SCHEMA_REGISTRY_URL: http://redpanda:8081
+      KAFKA_SVC_USER: demo
+      KAFKA_SVC_PASSWORD: demo
+      RUST_LOG: info
+    volumes:
+      - ./flexstream/pipelines:/etc/flexstream/pipelines:ro
+      - ./schemas:/etc/flexstream/schemas:ro
+      - ./data/flexout:/data/flexout
+    networks: [flexnet]
+    mem_limit: ${MEM_FLEXSTREAM_SKYWATCH_TRACKS}
+
+  # ── Skywatch: skywatch_contacts (skywatch.contacts -> 1 s epochs -> GFB) ─
+  flexstream-skywatch-contacts:
+    image: ${IMAGE_PREFIX}flexstream:${IMAGE_TAG}
+    container_name: flex-flexstream-skywatch-contacts
+    profiles: [skywatch]
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    command: ["--config", "/etc/flexstream/pipelines/skywatch_contacts.yaml"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      KAFKA_SECURITY_PROTOCOL: PLAINTEXT
+      KAFKA_SCHEMA_REGISTRY_URL: http://redpanda:8081
+      KAFKA_SVC_USER: demo
+      KAFKA_SVC_PASSWORD: demo
+      RUST_LOG: info
+    volumes:
+      - ./flexstream/pipelines:/etc/flexstream/pipelines:ro
+      - ./schemas:/etc/flexstream/schemas:ro
+      - ./data/flexout:/data/flexout
+    networks: [flexnet]
+    mem_limit: ${MEM_FLEXSTREAM_SKYWATCH_CONTACTS}
+
+  # ── Skywatch: skywatch_truth (skywatch.truth.threats -> 1 s epochs -> GFB) ─
+  flexstream-skywatch-truth:
+    image: ${IMAGE_PREFIX}flexstream:${IMAGE_TAG}
+    container_name: flex-flexstream-skywatch-truth
+    profiles: [skywatch]
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    command: ["--config", "/etc/flexstream/pipelines/skywatch_truth.yaml"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      KAFKA_SECURITY_PROTOCOL: PLAINTEXT
+      KAFKA_SCHEMA_REGISTRY_URL: http://redpanda:8081
+      KAFKA_SVC_USER: demo
+      KAFKA_SVC_PASSWORD: demo
+      RUST_LOG: info
+    volumes:
+      - ./flexstream/pipelines:/etc/flexstream/pipelines:ro
+      - ./schemas:/etc/flexstream/schemas:ro
+      - ./data/flexout:/data/flexout
+    networks: [flexnet]
+    mem_limit: ${MEM_FLEXSTREAM_SKYWATCH_TRUTH}
+
+  # ── flexstream L1: l1_iot (avro -> flatten -> lag -> derive -> 10 s epochs -> GFB + loopback) ─
+
+  flexstream-l1:
+    image: ${IMAGE_PREFIX}flexstream:${IMAGE_TAG}
+    container_name: flex-flexstream-l1
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    command: ["--config", "/etc/flexstream/pipelines/l1_iot.yaml"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      KAFKA_SECURITY_PROTOCOL: PLAINTEXT
+      KAFKA_SCHEMA_REGISTRY_URL: http://redpanda:8081
+      KAFKA_SVC_USER: demo          # unused for PLAINTEXT; satisfies auth resolution
+      KAFKA_SVC_PASSWORD: demo      # unused for PLAINTEXT; satisfies auth resolution
+      RUST_LOG: info
+    volumes:
+      - ./flexstream/pipelines:/etc/flexstream/pipelines:ro
+      - ./schemas:/etc/flexstream/schemas:ro       # loopback .avsc contracts
+      - ./data/flexout:/data/flexout
+    ports:
+      - "${HOST_FLEXSTREAM_L1_METRICS}:9090"   # Prometheus /metrics + /healthz
+    networks: [flexnet]
+    mem_limit: ${MEM_FLEXSTREAM_L1}
+
+  # ── flexstream L2: sliding-window aggregation of the L1 loopback ─────────────
+  #   iot.telemetry.l1 -> row_filter -> hop 300s/60s by (area, model) -> { l2_iot (MFB), iot.metrics.l2 }
+
+  flexstream-l2:
+    image: ${IMAGE_PREFIX}flexstream:${IMAGE_TAG}
+    container_name: flex-flexstream-l2
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    command: ["--config", "/etc/flexstream/pipelines/l2_iot.yaml"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      KAFKA_SECURITY_PROTOCOL: PLAINTEXT
+      KAFKA_SCHEMA_REGISTRY_URL: http://redpanda:8081
+      KAFKA_SVC_USER: demo
+      KAFKA_SVC_PASSWORD: demo
+      RUST_LOG: info
+    volumes:
+      - ./flexstream/pipelines:/etc/flexstream/pipelines:ro
+      - ./schemas:/etc/flexstream/schemas:ro
+      - ./data/flexout:/data/flexout
+    ports:
+      - "${HOST_FLEXSTREAM_L2_METRICS}:9090"
+    networks: [flexnet]
+    mem_limit: ${MEM_FLEXSTREAM_L2}
+
+  # ── HawkEye L1: hawkeye_drones (telemetry -> 1 s epochs -> GFB) ──────────────
+
+  flexstream-hawkeye-drones:
+    image: ${IMAGE_PREFIX}flexstream:${IMAGE_TAG}
+    container_name: flex-flexstream-hawkeye-drones
+    profiles: [hawkeye]
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    command: ["--config", "/etc/flexstream/pipelines/hawkeye_drones.yaml"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      KAFKA_SECURITY_PROTOCOL: PLAINTEXT
+      KAFKA_SCHEMA_REGISTRY_URL: http://redpanda:8081
+      KAFKA_SVC_USER: demo
+      KAFKA_SVC_PASSWORD: demo
+      RUST_LOG: info
+    volumes:
+      - ./flexstream/pipelines:/etc/flexstream/pipelines:ro
+      - ./schemas:/etc/flexstream/schemas:ro
+      - ./hawkeye:/etc/flexstream/hawkeye:ro       # zones.geojson
+      - ./data/flexout:/data/flexout
+    ports:
+      - "${HOST_FLEXSTREAM_HAWKEYE_METRICS}:9090"
+    networks: [flexnet]
+    mem_limit: ${MEM_FLEXSTREAM_HAWKEYE_DRONES}
+
+  # ── HawkEye L2: hawkeye_heat (readings -> thermal_triangulate -> H3 cells -> H3F) ─
+
+  flexstream-hawkeye-heat:
+    image: ${IMAGE_PREFIX}flexstream:${IMAGE_TAG}
+    container_name: flex-flexstream-hawkeye-heat
+    profiles: [hawkeye]
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    command: ["--config", "/etc/flexstream/pipelines/hawkeye_heat.yaml"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      KAFKA_SECURITY_PROTOCOL: PLAINTEXT
+      KAFKA_SCHEMA_REGISTRY_URL: http://redpanda:8081
+      KAFKA_SVC_USER: demo
+      KAFKA_SVC_PASSWORD: demo
+      RUST_LOG: info
+    volumes:
+      - ./flexstream/pipelines:/etc/flexstream/pipelines:ro
+      - ./schemas:/etc/flexstream/schemas:ro
+      - ./hawkeye:/etc/flexstream/hawkeye:ro       # zones.geojson
+      - ./data/flexout:/data/flexout
+    networks: [flexnet]
+    mem_limit: ${MEM_FLEXSTREAM_HAWKEYE_HEAT}
+
+  # ── HawkEye L2: hawkeye_fixes (readings -> thermal_triangulate -> fixes -> Kafka) 
+
+  flexstream-hawkeye-fixes:
+    image: ${IMAGE_PREFIX}flexstream:${IMAGE_TAG}
+    container_name: flex-flexstream-hawkeye-fixes
+    profiles: [hawkeye]
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    command: ["--config", "/etc/flexstream/pipelines/hawkeye_fixes.yaml"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      KAFKA_SECURITY_PROTOCOL: PLAINTEXT
+      KAFKA_SCHEMA_REGISTRY_URL: http://redpanda:8081
+      KAFKA_SVC_USER: demo
+      KAFKA_SVC_PASSWORD: demo
+      RUST_LOG: info
+    volumes:
+      - ./flexstream/pipelines:/etc/flexstream/pipelines:ro
+      - ./schemas:/etc/flexstream/schemas:ro
+      - ./hawkeye:/etc/flexstream/hawkeye:ro       # zones.geojson
+      - ./data/flexout:/data/flexout
+    networks: [flexnet]
+    mem_limit: ${MEM_FLEXSTREAM_HAWKEYE_FIXES}
+
+  # ── flexdb: SQL query server over the local flex-format shards ──────────────
+
+  flexdb:
+    image: ${IMAGE_PREFIX}flexdb:${IMAGE_TAG}
+    container_name: flex-flexdb
+    command: ["--catalog", "/etc/flexdb/catalog.yaml"]
+    environment:
+      PORT: "8090"
+      FLEXDB_CATALOG_RELOAD_SECS: "10"   # hot-pick-up new shards as flexstream writes
+      FLEXDB_CACHE_MB: ${FLEXDB_CACHE_MB}   # explicit shard-cache budget (else 60% of detected memory)
+      FLEXDB_SHARD_PREFETCH: ${FLEXDB_SHARD_PREFETCH}   # decoded shards in flight per partition
+      # Static files from ui/site: the FlexDB query UI, and Globe Trotter with
+      # its config. Globe Trotter reads the shard files directly, as plain
+      # static files under /shards/ (the local stand-in for a GCS bucket);
+      # it never calls FlexDB's API.
+      FLEXDB_UI_DIR: /srv/ui
+      RUST_LOG: flexdb=info
+    volumes:
+      - ./flexdb/catalog.yaml:/etc/flexdb/catalog.yaml:ro
+      - ./data/flexout:/data/flexout:ro
+      - ./ui/site:/srv/ui:ro
+      - ./data/flexout:/srv/ui/shards:ro   # mount point ui/site/shards is created by build-ui.sh
+    ports:
+      - "${HOST_FLEXDB_PORT}:8090"
+    networks: [flexnet]
+    mem_limit: ${MEM_FLEXDB}
+    cpus: ${CPUS_FLEXDB}         # sets query parallelism (target_partitions = CPU quota)
+
+  # ── pyflex: Python SDK (run-on-demand: docker compose run --rm pyflex <script>) ─
+
+  pyflex:
+    build:
+      context: ..
+      dockerfile: flex-local-demo/pyflex/Dockerfile
+      args:
+        CARGO_PROFILE_RELEASE_LTO: thin
+        CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    image: ${IMAGE_PREFIX}flex-demo-pyflex:${IMAGE_TAG}
+    container_name: flex-pyflex
+    profiles: [tools]          # not started by `up`; use `make pyflex` / `make pyflex-db`
+    volumes:
+      - ./data/flexout:/data/flexout:ro
+      - ./pyflex/scripts:/scripts:ro   # live-editable; no rebuild needed to tweak queries
+    networks: [flexnet]
+
+  # ── Redpanda Console (optional): docker compose --profile console up ─────────
+  redpanda-console:
+    image: ${REDPANDA_CONSOLE_TAG}
+    container_name: flex-redpanda-console
+    profiles: [console]
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKERS: redpanda:9092
+      KAFKA_SCHEMAREGISTRY_ENABLED: "true"
+      KAFKA_SCHEMAREGISTRY_URLS: http://redpanda:8081
+    ports:
+      - "${HOST_CONSOLE_PORT}:8080"
+    networks: [flexnet]
+
+volumes:
+  redpanda-data:

@@ -1,0 +1,74 @@
+# flex-local-demo — Skywatch writer: skywatch_contacts (SIMULATION; SKYWATCH-PLAN.md §8).
+#
+# The sensors locating each track (skywatch.contacts, from skywatch_locate) as a
+# GFB streaming dataset — the halo of sensors under each threat, coloured by its
+# track — one entry per sensor per 1-second epoch while it locates one, and one
+# with track_hue 0 when it stops (the globe holds a sensor's last value).
+#
+#   avro_decode(skywatch.contacts) -> window_assign (1 s, per sensor) -> window_flush -> GFB
+name: skywatch_contacts
+version: 1
+
+auth:
+  username_env: KAFKA_SVC_USER
+  password_secret: KAFKA_SVC_PASSWORD
+  password_env: KAFKA_SVC_PASSWORD
+
+source:
+  type: kafka
+  env: DEV
+  topic_id: skywatch.contacts
+  topic_name: skywatch.contacts
+  format: avro
+  consumer_group: skywatch_contacts-cg
+  startup_mode: latest-offset
+  event_watermark: event_ts
+
+stages:
+  - type: window_assign
+    window:
+      type: tumbling
+      size: 1s
+      timestamp_field: event_ts
+      watermark_tolerance: 1s   # a slot's rows arrive together
+      group_by: [sensor_id]
+    aggregations:
+      - { column: lat,       function: last, output: lat }
+      - { column: lon,       function: last, output: lon }
+      - { column: track_id,  function: last, output: track_id }
+      - { column: track_hue, function: last, output: track_hue }
+      - { column: class_id,  function: last, output: class_id }
+      - { column: level_db,  function: last, output: level_db }
+      - { column: snr_db,    function: last, output: snr_db }
+      - { column: event_ts,  function: last, output: event_ts }
+  - type: window_flush
+
+output:
+  format: gfb
+  gcs_bucket: /data/flexout/skywatch_contacts/
+  compress: gzip
+  shard_format: shd4
+  merge_partitions: true
+  shard_period: 10s
+  epoch_interval: 1s
+  flush_mode: on_close
+  allowed_lateness: 1s
+  entity_key: sensor_id
+  geometry:
+    type: point
+    has_altitude: false
+    geom_is_temporal: true
+    position_columns: { lon: lon, lat: lat }
+  manifest:
+    live_ttl: "6h"
+    merged_interval: "1h"
+    merged_ttl: "24h"
+  static_columns:
+    - { name: sensor_id, type: enum32 }
+  temporal_columns:
+    - { name: track_id,  type: enum32 }
+    - { name: track_hue, type: int32 }
+    - { name: class_id,  type: int32 }
+    - { name: level_db,  type: float64 }
+    - { name: snr_db,    type: float64 }
+    - { name: event_ts,  type: int64 }

@@ -1,0 +1,26 @@
+{
+  "folders": [
+    {
+      "path": "../flex-format"
+    },
+    {
+      "path": "../flexdb"
+    },
+    {
+      "path": "../flexstream"
+    },
+    {
+      "path": "../pyflex"
+    },
+    {
+      "path": "../flexlog"
+    },
+    {
+      "path": "."
+    },
+    {
+      "path": "../flexops-dashboards"
+    }
+  ],
+  "settings": {}
+}

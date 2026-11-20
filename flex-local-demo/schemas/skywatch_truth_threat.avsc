@@ -1,0 +1,21 @@
+{
+  "type": "record",
+  "name": "TruthThreat",
+  "namespace": "com.flex.demo.skywatch",
+  "doc": "Skywatch (SIMULATED) ground truth, topic skywatch.truth.threats: every threat's true state once per real second while it flies, and a last record when it is destroyed or reaches its target, key = threat_id. For scoring the fusion and for the truth overlay — the fusion never reads it.",
+  "fields": [
+    { "name": "threat_id",   "type": "string" },
+    { "name": "event_ts",    "type": "long",   "doc": "Real epoch seconds." },
+    { "name": "sim_ts",      "type": "double", "doc": "Simulated seconds since the scenario epoch (the clock detections' arrival_ms uses, in seconds)." },
+    { "name": "wave",        "type": "int",    "doc": "Attack wave number (the wave repeats every cycle)." },
+    { "name": "class",       "type": "string", "doc": "drone | decoy | missile." },
+    { "name": "direction",   "type": "string", "doc": "Launch area: north | north-east | east | south-east | south." },
+    { "name": "target",      "type": "string", "doc": "The city it is flying to." },
+    { "name": "lat",         "type": "double" },
+    { "name": "lon",         "type": "double" },
+    { "name": "alt_m",       "type": "float",  "doc": "Height above the ground, metres." },
+    { "name": "speed_kmh",   "type": "float" },
+    { "name": "heading_deg", "type": "float",  "doc": "Degrees clockwise from north." },
+    { "name": "phase",       "type": "string", "doc": "launch | transit | terminal (the last 15 km), then destroyed | impact on its last record." }
+  ]
+}

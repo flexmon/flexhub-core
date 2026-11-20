@@ -1,0 +1,73 @@
+[package]
+name = "flexdb-wasm"
+version = "0.3.0"
+edition = "2021"
+publish = false
+description = "FlexDB's DataFusion SQL engine compiled to WebAssembly for in-browser queries over flex data"
+
+# Standalone workspace so the wasm-only dependency set (wasm-bindgen, js-sys,
+# getrandom/js) stays out of the main workspace and its Cargo.lock.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# C reference LZ4/ZSTD for SHD4 (several times faster decode than the pure-Rust ones).
+# Needs a clang that targets wasm32: build.sh sets CC/AR for the wasm target.
+codec-c = ["flex-format/codec-c"]
+
+[dependencies]
+# SHD4 codecs: pure Rust by default; `codec-c` (build.sh enables it when a
+# wasm-capable clang is found, e.g. Homebrew LLVM) compiles the C LZ4/ZSTD to wasm.
+flex-format = { path = "../flex-format", default-features = false }
+# FlexDB's engine-agnostic SQL surface (UDFs, epoch pruning, manifests) — the same
+# code the server runs; `server` stays off so no server-only dependencies are built.
+flexdb = { path = "../flexdb", default-features = false }
+
+# compression / parquet / crypto pull in C libraries and recursive_protection
+# needs stacker (platform asm) — none of those build for wasm32-unknown-unknown.
+datafusion = { version = "46", default-features = false, features = [
+    "nested_expressions",
+    "datetime_expressions",
+    "encoding_expressions",
+    "regex_expressions",
+    "string_expressions",
+    "unicode_expressions",
+] }
+arrow = { version = "54", features = ["ipc", "json"] }
+async-trait = "0.1"
+futures = { version = "0.3", features = ["executor"] }
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "macros"] }
+anyhow = "1"
+# Session start time uses Utc::now(); std::time is unimplemented on wasm32-unknown-unknown.
+chrono = { version = "0.4", default-features = false, features = ["clock", "wasmbind"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+flate2 = "1"
+
+
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+console_error_panic_hook = "0.1"
+
+# getrandom (via DataFusion's hashing) needs a randomness source in the browser.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
+getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
+
+# getrandom's JS backends are wasm32-only: on wasm64, src/random.rs supplies
+# crypto.getRandomValues through getrandom's custom-backend hooks.
+[target.'cfg(target_arch = "wasm64")'.dependencies]
+getrandom_02 = { package = "getrandom", version = "0.2", features = ["custom"] }
+getrandom_03 = { package = "getrandom", version = "0.3" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[dev-dependencies]
+# Native baseline only (examples/native_bench.rs); resolver 2 keeps these features out of the wasm build.
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

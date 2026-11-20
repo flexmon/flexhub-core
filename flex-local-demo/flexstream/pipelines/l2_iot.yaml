@@ -1,0 +1,113 @@
+# flex-local-demo — Level 2 (L2) pipeline: l2_iot.
+#
+# An L2 job aggregates. It consumes the L1 loopback (the normalised, full-fidelity
+# stream), keeps only sensors on station in the storm, and computes a SLIDING
+# (hop) window: every minute it emits the trailing 5-minute aggregate per
+# (storm_band, sensor_model). Each record falls into size/slide = 5 overlapping
+# windows.
+#
+#   avro_decode(iot.telemetry.l1) -> row_filter (tracking) -> window_assign (hop 300s/60s)
+#     -> window_flush -> expression (share) -> { MFB shards, Kafka loopback }
+#
+# The loopback feeds the decision engine; the shards feed FlexDB and pyFlex.
+# The pipeline name is also the dataset name: FlexStream names the manifest and
+# shard files after it (l2_iot.manifest.json, l2_iot-w<epoch>.shd4).
+name: l2_iot
+version: 1
+
+# Required by the config schema; unused for the local PLAINTEXT broker (see l1_iot.yaml).
+auth:
+  username_env: KAFKA_SVC_USER
+  password_secret: KAFKA_SVC_PASSWORD
+  password_env: KAFKA_SVC_PASSWORD
+
+source:
+  type: kafka
+  env: DEV
+  topic_id: iot.telemetry.l1
+  topic_name: iot.telemetry.l1   # -> schema subject "iot.telemetry.l1-value"
+  format: avro
+  consumer_group: l2_iot-cg
+  startup_mode: earliest-offset
+  event_watermark: event_ts
+
+stages:
+  # Storm measurements only: sensors on standby at a launch site or still
+  # deploying report position but are not yet sampling the storm.
+  - type: row_filter
+    filter: "mission_state = 'tracking'"
+
+  # Sliding window. `size` is the window length, `slide` the emit cadence.
+  # group_by columns come out as strings; sum/min/max keep their input type
+  # (samples and storm_category Int64, the rest Float64); count is Int64 and
+  # counts values of the named column. avg is only used on Float64 inputs (avg
+  # of an Int64 input is truncated to Int64).
+  - type: window_assign
+    window:
+      type: hop
+      size: 300s
+      slide: 60s
+      timestamp_field: event_ts
+      watermark_tolerance: 30s
+      group_by: [storm_band, sensor_model]
+    aggregations:
+      - { column: samples,                function: count, output: readings }  # count rows via a never-null column; "*" is not special-cased and yields 0
+      - { column: samples,                function: sum,   output: samples }
+      - { column: hurricane_force,        function: sum,   output: hurricane_force_readings }
+      - { column: sea_level_pressure_hpa, function: min,   output: pressure_min }
+      - { column: sea_level_pressure_hpa, function: avg,   output: pressure_avg }
+      - { column: wind_speed_ms,          function: max,   output: wind_max }
+      - { column: wind_speed_ms,          function: avg,   output: wind_avg }
+      - { column: rain_rate_mmh,          function: max,   output: rain_max }
+      - { column: air_temp_c,             function: avg,   output: air_temp_avg }
+      - { column: battery_pct,            function: min,   output: battery_min }
+      - { column: storm_category,         function: max,   output: storm_category }
+  - type: window_flush
+
+  # Post-aggregation share. `expression`, not `derive` (float literal).
+  - type: expression
+    columns:
+      - { column: hurricane_force_pct, expr: "hurricane_force_readings * 100.0 / readings" }
+
+# Loopback: one record per (storm_band, sensor_model) per closed window, for the
+# decision engine. Keyed by storm_band so a band's windows stay ordered.
+loopback:
+  - env: DEV
+    topic_id: iot.metrics.l2
+    topic_name: iot.metrics.l2                  # -> subject "iot.metrics.l2-value"
+    format: avro
+    avro_schema_path: /etc/flexstream/schemas/iot_metrics_l2.avsc
+    key_column: storm_band
+
+output:
+  format: mfb
+  gcs_bucket: /data/flexout/l2_iot/
+  compress: gzip
+  shard_format: shd4                         # SHD4 shards (uncompressed Arrow buffers; the default)
+  merge_partitions: true
+  shard_period: 60s                          # one shard per slide
+  epoch_interval: 60s
+  flush_mode: on_close
+  allowed_lateness: 60s
+  manifest:
+    live_ttl: "168h"
+    merged_interval: "1h"
+    merged_ttl: "720h"
+  static_columns: []
+  temporal_columns:
+    - { name: storm_band,               type: enum32 }
+    - { name: sensor_model,             type: enum32 }
+    - { name: readings,                 type: int64 }
+    - { name: samples,                  type: int64 }
+    - { name: hurricane_force_readings, type: float64 }
+    - { name: hurricane_force_pct,      type: float64 }
+    - { name: pressure_min,             type: float64 }
+    - { name: pressure_avg,             type: float64 }
+    - { name: wind_max,                 type: float64 }
+    - { name: wind_avg,                 type: float64 }
+    - { name: rain_max,                 type: float64 }
+    - { name: air_temp_avg,             type: float64 }
+    - { name: battery_min,              type: float64 }
+    - { name: storm_category,           type: int64 }
+    - { name: win_start,                type: int64 }
+    - { name: win_end,                  type: int64 }

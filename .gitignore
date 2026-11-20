@@ -1,0 +1,10 @@
+.DS_Store
+*.swp
+*.log
+.vscode/
+.idea/
+target/
+
+# Local Claude Code settings (machine-specific; may record local paths/commands)
+.claude/settings.local.json
+crates/flexstream/certs/

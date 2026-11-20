@@ -1,0 +1,49 @@
+# ─── Rust build artifacts ───────────────────────────────────────────
+target/
+.build/
+
+# Cargo.lock is committed intentionally — FlexDB is a binary, not a library.
+# Reproducible builds require the lockfile.
+
+# ─── Test data (auto-generated) ─────────────────────────────────────
+# Never commit binary test fixtures. Regenerate with:
+#   cargo test --test gen_mfb_test_data -- --nocapture
+#   cargo test --test gen_gfb_test_data -- --nocapture
+#   cargo test --test gen_h3f_test_data -- --nocapture
+#   cargo test --test generate_streaming_test_data -- --nocapture
+test-data/
+
+# ─── Log files ──────────────────────────────────────────────────────
+*.log
+flexdb.log
+flexdb_*.log
+server.log
+
+# ─── Local catalog overrides ────────────────────────────────────────
+# Keep the committed catalog templates in catalogs/ but ignore
+# local scratch overrides, backups, and generated test catalogs.
+catalogs/catalog.yaml.bak
+catalogs/catalog-combined-local.yaml
+catalogs/catalog-local.yaml
+catalogs/catalog-local-gcs.yaml
+catalogs/catalog-streaming-local.yaml
+catalogs/catalog-test.yaml
+
+# ─── Scratch / temp binaries ────────────────────────────────────────
+out.bin
+*.bin.tmp
+/tmp-*
+
+# ─── Python scratch ─────────────────────────────────────────────────
+.pytest_cache/
+__pycache__/
+*.pyc
+test_query.py
+
+# ─── IDE and OS files ───────────────────────────────────────────────
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db

@@ -1,0 +1,27 @@
+# Build context for crates/flexlog/Dockerfile. BuildKit reads this INSTEAD of
+# the repo-root .dockerignore. Paths are relative to the CONTEXT ROOT (the repo
+# root), not to this file.
+#
+# Replaces crates/flexlog/.dockerignore, which Docker never read (a plain
+# .dockerignore is only honoured at the context root). That stale file also
+# excluded `*.json`, which would have dropped crates/flexlog/suppression-defs.json
+# had it ever taken effect.
+*
+!Cargo.toml
+!Cargo.lock
+!crates/
+
+# Re-exclude the bulk that lives inside crates/.
+# NOTE: crates/flexlog/proto/ and crates/flexlog/ort-libs/ are deliberately NOT
+# excluded. build.rs compiles proto/flexlog.proto, and ort-libs/ is the offline
+# ONNX Runtime drop used when cdn.pyke.io is unreachable behind a proxy.
+**/target/
+**/docs/
+**/tests/
+**/.agents/
+**/.claude/
+**/.git/
+**/__pycache__/
+**/.fastembed_cache/
+**/*.md
+**/*.log

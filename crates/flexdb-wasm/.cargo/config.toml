@@ -1,0 +1,10 @@
+[build]
+target = "wasm32-unknown-unknown"
+
+[target.wasm32-unknown-unknown]
+# getrandom 0.3 only uses the JS (crypto.getRandomValues) backend when this cfg is set.
+rustflags = ['--cfg', 'getrandom_backend="wasm_js"', '-C', 'target-feature=+simd128']
+
+[target.wasm64-unknown-unknown]
+# 64-bit memory (Phase 5): getrandom's custom backend is src/random.rs.
+rustflags = ['--cfg', 'getrandom_backend="custom"', '-C', 'target-feature=+simd128']

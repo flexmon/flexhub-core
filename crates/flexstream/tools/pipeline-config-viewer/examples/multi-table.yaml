@@ -1,0 +1,67 @@
+name: multi-table-routing
+version: 1
+
+auth:
+  username_env: KAFKA_SVC_USER
+  password_secret: KAFKA_SVC_PASSWORD
+  password_env: KAFKA_SVC_PASSWORD
+
+source:
+  type: kafka
+  env: DEV
+  topic_id: telemetry.events
+  topic_name: telemetry.events
+  format: avro
+  consumer_group: multi-table-cg
+  startup_mode: earliest-offset
+  event_watermark: event_ts
+
+stages:
+  # Route by record type
+  - type: route_by_field
+    field: record_type
+    known_values: [metrics, logs, traces]
+    fallback: unknown
+
+  # Metrics path
+  - type: column_select
+    target_table: metrics
+    columns: [device_id, metric_name, metric_value, timestamp]
+
+  - type: window_assign
+    target_table: metrics
+    window_type: tumbling
+    window_size: 60s
+    group_by: [device_id, metric_name]
+    aggregates:
+      metric_value: [sum, avg, min, max]
+
+  - type: window_flush
+    target_table: metrics
+
+  # Logs path
+  - type: column_select
+    target_table: logs
+    columns: [device_id, severity, message, timestamp]
+
+  - type: log_bloom
+    target_table: logs
+    message_column: message
+    false_positive_rate: 0.01
+
+  # Traces path
+  - type: kv_array_extract
+    target_table: traces
+    source_column: span_attributes
+    mappings:
+      trace.id: trace_id
+      span.id: span_id
+      service.name: service_name
+
+output:
+  format: mfb
+  gcs_bucket: gs://my-bucket/telemetry/
+  compress: gzip
+  shard_period: 60s
+  epoch_interval: 60s
+  allowed_lateness: 30s

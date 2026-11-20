@@ -1,0 +1,26 @@
+diff -ru a/src/block/wasm.rs b/src/block/wasm.rs
+--- a/src/block/wasm.rs	2026-10-09 21:50:38
++++ b/src/block/wasm.rs	2026-10-09 21:50:39
+@@ -1,7 +1,9 @@
+-use core::{
+-    arch::wasm32::*,
+-    ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Not},
+-};
++// The SIMD intrinsics are the same on both wasm targets; only the module differs.
++#[cfg(target_arch = "wasm32")]
++use core::arch::wasm32::*;
++#[cfg(target_arch = "wasm64")]
++use core::arch::wasm64::*;
++use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Not};
+ 
+ #[derive(Copy, Clone, Debug)]
+ #[repr(transparent)]
+diff -ru a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs	2026-10-09 21:50:38
++++ b/src/lib.rs	2026-10-09 21:50:52
+@@ -1,3 +1,5 @@
++// wasm64's SIMD intrinsics are nightly-only (rust-lang/rust#90599); the wasm64 build is nightly.
++#![cfg_attr(target_arch = "wasm64", feature(simd_wasm64))]
+ //! `FixedBitSet` is a simple fixed size set of bits.
+ //!
+ //! ### Crate features

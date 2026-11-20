@@ -1,0 +1,19 @@
+{
+  "type": "record",
+  "name": "TruthTarget",
+  "namespace": "com.flex.demo.hawkeye",
+  "doc": "HawkEye (SIMULATED) ground truth, topic hawkeye.truth.targets: one record per outdoor heat source per second, key = target_id. For scoring the triangulation; nothing downstream of the sensor reads it.",
+  "fields": [
+    { "name": "target_id",  "type": "string" },
+    { "name": "event_ts",   "type": "long",   "doc": "Epoch seconds." },
+    { "name": "class",      "type": "string", "doc": "person | vehicle | train | fire | parked_vehicle | hvac." },
+    { "name": "lat",        "type": "double" },
+    { "name": "lon",        "type": "double" },
+    { "name": "height_m",   "type": "float",  "doc": "Height of the heat source above the ground." },
+    { "name": "heading_deg","type": "float" },
+    { "name": "speed_ms",   "type": "float" },
+    { "name": "delta_t_c",  "type": "float",  "doc": "Contrast over the local background at the source, deg C." },
+    { "name": "area_m2",    "type": "float",  "doc": "Warm area seen from above." },
+    { "name": "anomaly",    "type": "string", "doc": "Scripted anomaly this target plays, or empty." }
+  ]
+}

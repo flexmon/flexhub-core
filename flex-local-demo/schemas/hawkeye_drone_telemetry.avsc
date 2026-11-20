@@ -1,0 +1,23 @@
+{
+  "type": "record",
+  "name": "DroneTelemetry",
+  "namespace": "com.flex.demo.hawkeye",
+  "doc": "HawkEye (SIMULATED) drone telemetry, topic hawkeye.drone.telemetry: one record per drone per second, key = drone_id. Position is the drone's navigation solution (GNSS, with its noise). scenario_hour / sun_elev_deg / ambient_c are the simulated time of day, which runs faster than event time (a 24 h cycle every HAWKEYE_CYCLE_MINUTES).",
+  "fields": [
+    { "name": "drone_id",        "type": "string", "doc": "Formation slot, hx-00000 .. (a slot keeps its id across battery swaps)." },
+    { "name": "event_ts",        "type": "long",   "doc": "Epoch seconds." },
+    { "name": "lat",             "type": "double" },
+    { "name": "lon",             "type": "double" },
+    { "name": "alt_m",           "type": "float",  "doc": "Height above the ground (coastal: ≈ sea level), metres." },
+    { "name": "heading_deg",     "type": "float",  "doc": "Degrees clockwise from north." },
+    { "name": "ground_speed_ms", "type": "float" },
+    { "name": "status",          "type": "string", "doc": "survey | turn (banking between lanes: sensor off) | sensor_fault | link_degraded." },
+    { "name": "lane",            "type": "int",    "doc": "Survey lane the drone is flying." },
+    { "name": "battery_pct",     "type": "float" },
+    { "name": "link_quality",    "type": "float",  "doc": "0..1; low inside the interference area." },
+    { "name": "sensor_temp_c",   "type": "float" },
+    { "name": "scenario_hour",   "type": "float",  "doc": "Simulated local time of day, hours 0..24." },
+    { "name": "sun_elev_deg",    "type": "float",  "doc": "Simulated sun elevation; below -6 is night." },
+    { "name": "ambient_c",       "type": "float",  "doc": "Simulated air temperature." }
+  ]
+}

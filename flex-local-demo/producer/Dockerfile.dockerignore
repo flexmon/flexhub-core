@@ -1,0 +1,29 @@
+# Build context for flex-local-demo/producer/Dockerfile. BuildKit reads this
+# INSTEAD of the repo-root .dockerignore. Paths are relative to the CONTEXT ROOT
+# (the repo root), not to this file.
+#
+# The producer is not a member of the flexhub-core workspace, but its path
+# dependency crates/flexstream-kafka-client inherits version/edition/dependency
+# versions from the root [workspace] tables, so the root manifest and the whole
+# crates/ tree both have to be present for `cargo metadata` to succeed.
+# Everything else, including the 711 MB flex-local-demo/data/ tree, stays out.
+*
+!Cargo.toml
+!Cargo.lock
+!crates/
+!flex-local-demo/producer/
+# src/main.rs does include_str!("../../schemas/iot_telemetry.avsc").
+!flex-local-demo/schemas/
+# src/hawkeye embeds the HawkEye scenario.
+!flex-local-demo/hawkeye/scenario.json.gz
+# src/skywatch embeds the Skywatch world.
+!flex-local-demo/skywatch/world.json.gz
+
+**/target/
+**/docs/
+**/tests/
+**/testdata/
+**/.agents/
+**/.claude/
+**/.fastembed_cache/
+**/*.md

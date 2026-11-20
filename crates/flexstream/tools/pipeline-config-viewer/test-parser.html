@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Parser Test</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/js-yaml/4.1.0/js-yaml.min.js"></script>
+</head>
+<body>
+    <h1>Parser Test</h1>
+    <pre id="output"></pre>
+    <script>
+        // Simulate FlexViz namespace and stage definitions
+        window.FlexViz = { modules: {} };
+
+        // Mock stage definitions
+        const stageRegistry = {
+            'column_select': { name: 'Column Select' },
+            'lag': { name: 'LAG Window' },
+            'route_by_field': { name: 'Route By Field' },
+            'json_unnest': { name: 'JSON Unnest' }
+        };
+
+        window.STAGE_REGISTRY = stageRegistry;
+
+        window.getStageDefinition = function(type) {
+            return stageRegistry[type] || { name: type };
+        };
+    </script>
+
+    <!-- Load parser -->
+    <script src="js/parser.js"></script>
+
+    <script>
+        // Load and test the YAML
+        fetch('test-simple.yaml')
+            .then(r => r.text())
+            .then(yamlText => {
+                try {
+                    const result = FlexViz.modules.parseYAML(yamlText);
+                    document.getElementById('output').textContent = JSON.stringify(result, null, 2);
+                } catch (e) {
+                    document.getElementById('output').textContent = 'ERROR: ' + e.message;
+                    console.error(e);
+                }
+            })
+            .catch(e => {
+                document.getElementById('output').textContent = 'FETCH ERROR: ' + e.message;
+                console.error(e);
+            });
+    </script>
+</body>
+</html>

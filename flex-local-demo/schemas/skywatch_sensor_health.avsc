@@ -1,0 +1,17 @@
+{
+  "type": "record",
+  "name": "SensorHealth",
+  "namespace": "com.flex.demo.skywatch",
+  "doc": "Skywatch (SIMULATED) acoustic sensor heartbeat, topic skywatch.sensor.health: one record per working sensor per real minute, key = sensor_id. A sensor that has failed (battery, damage) sends nothing: missing heartbeats are how it shows.",
+  "fields": [
+    { "name": "sensor_id",   "type": "string" },
+    { "name": "event_ts",    "type": "long",   "doc": "Real epoch seconds." },
+    { "name": "lat",         "type": "double" },
+    { "name": "lon",         "type": "double" },
+    { "name": "env",         "type": "string", "doc": "Site environment: urban | forest | rural." },
+    { "name": "battery_pct", "type": "float" },
+    { "name": "noise_db",    "type": "float",  "doc": "Background noise over the last minute, dB(A)." },
+    { "name": "gnss_ok",     "type": "boolean", "doc": "GNSS time lock; without it the sensor's clock drifts and its arrival times are not usable for locating." },
+    { "name": "status",      "type": "string", "doc": "ok | low_battery | no_gnss." }
+  ]
+}

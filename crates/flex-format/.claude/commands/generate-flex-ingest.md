@@ -1,0 +1,1 @@
+../../.agents/workflows/generate-flex-ingest.md

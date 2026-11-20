@@ -1,0 +1,8 @@
+datasets: []
+
+views:
+  - name: test_view
+    sql: |
+      SELECT table_name, table_type
+      FROM information_schema.tables
+      LIMIT 5

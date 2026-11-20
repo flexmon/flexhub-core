@@ -1,0 +1,102 @@
+# flex-local-demo — HawkEye L1 pipeline: hawkeye_drones (SIMULATION; HAWKEYE-PLAN.md §8).
+#
+# Every drone of the simulated swarm, every second, at full fidelity: a GeoFlex
+# (GFB) streaming dataset that Globe Trotter animates as the drones layer.
+#
+#   avro_decode(hawkeye.drone.telemetry) -> column_select -> expression (alt_ft)
+#     -> window_assign (1 s tumbling, per drone) -> window_flush -> GFB shards
+#
+# The producer emits exactly one record per drone per second, so a 1 s tumbling
+# window per drone assigns every record to its epoch by event time and carries it
+# through unchanged (`last`). FlexStream assembles sixty 1-second epochs into each
+# 1-minute file: sixty entries per drone per file. A file is written when its
+# minute closes, so the newest data on disk is up to a minute old.
+#
+# Kafka connection comes from env (EnvKafkaAuthProvider), as for l1_iot.
+name: hawkeye_drones
+version: 1
+
+auth:
+  username_env: KAFKA_SVC_USER
+  password_secret: KAFKA_SVC_PASSWORD
+  password_env: KAFKA_SVC_PASSWORD
+
+source:
+  type: kafka
+  env: DEV
+  topic_id: hawkeye.drone.telemetry
+  topic_name: hawkeye.drone.telemetry     # -> schema subject "hawkeye.drone.telemetry-value"
+  format: avro
+  consumer_group: hawkeye_drones-cg
+  startup_mode: latest-offset             # a live view: start from now
+  event_watermark: event_ts
+
+stages:
+  - type: column_select
+    columns: [drone_id, event_ts, lat, lon, alt_m, heading_deg, ground_speed_ms, status, lane,
+              battery_pct, link_quality, sensor_temp_c, scenario_hour, sun_elev_deg, ambient_c]
+
+  # GeoFlex altitude is in feet.
+  - type: expression
+    columns:
+      - { column: alt_ft, expr: "alt_m * 3.28084" }
+
+  # One row per drone per 1-second epoch. The drone and its status are the group
+  # key (strings ride in the key); every other field is carried through.
+  - type: window_assign
+    window:
+      type: tumbling
+      size: 1s
+      timestamp_field: event_ts
+      watermark_tolerance: 2s
+      group_by: [drone_id, status]
+    aggregations:
+      - { column: lat,             function: last, output: lat }
+      - { column: lon,             function: last, output: lon }
+      - { column: alt_ft,          function: last, output: alt_ft }
+      - { column: heading_deg,     function: last, output: heading_deg }
+      - { column: ground_speed_ms, function: last, output: ground_speed_ms }
+      - { column: lane,            function: last, output: lane }
+      - { column: battery_pct,     function: last, output: battery_pct }
+      - { column: link_quality,    function: last, output: link_quality }
+      - { column: sensor_temp_c,   function: last, output: sensor_temp_c }
+      - { column: scenario_hour,   function: last, output: scenario_hour }
+      - { column: sun_elev_deg,    function: last, output: sun_elev_deg }
+      - { column: ambient_c,       function: last, output: ambient_c }
+      - { column: event_ts,        function: last, output: event_ts }
+  - type: window_flush
+
+output:
+  format: gfb
+  gcs_bucket: /data/flexout/hawkeye_drones/   # non-gs:// path => local filesystem
+  compress: gzip
+  shard_format: shd4
+  merge_partitions: true
+  shard_period: 60s                          # one file per minute ...
+  epoch_interval: 1s                         # ... of sixty 1-second epochs
+  flush_mode: on_close
+  allowed_lateness: 2s
+  entity_key: drone_id
+  geometry:
+    type: point
+    has_altitude: true
+    geom_is_temporal: true
+    position_columns: { lon: lon, lat: lat, alt: alt_ft }
+  manifest:
+    live_ttl: "6h"        # a live view; the hawkeye.* topics keep an hour
+    merged_interval: "1h"
+    merged_ttl: "24h"
+  static_columns:
+    - { name: drone_id, type: enum32 }
+  temporal_columns:
+    - { name: status,          type: enum32 }
+    - { name: lane,            type: int32 }
+    - { name: heading_deg,     type: float64 }
+    - { name: ground_speed_ms, type: float64 }
+    - { name: battery_pct,     type: float64 }
+    - { name: link_quality,    type: float64 }
+    - { name: sensor_temp_c,   type: float64 }
+    - { name: scenario_hour,   type: float64 }
+    - { name: sun_elev_deg,    type: float64 }
+    - { name: ambient_c,       type: float64 }
+    - { name: event_ts,        type: int64 }

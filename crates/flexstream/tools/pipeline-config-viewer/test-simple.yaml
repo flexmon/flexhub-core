@@ -1,0 +1,36 @@
+name: test-simple
+version: 1
+
+auth:
+  username_env: KAFKA_SVC_USER
+  password_secret: KAFKA_SVC_PASSWORD
+  password_env: KAFKA_SVC_PASSWORD
+
+source:
+  type: kafka
+  env: DEV
+  topic_id: test.topic
+  topic_name: test.topic
+  format: avro
+  consumer_group: test-cg
+  startup_mode: earliest-offset
+  event_watermark: event_ts
+
+stages:
+  - type: column_select
+    target_table: main
+    columns: [id, name, value]
+
+  - type: lag
+    key: [id]
+    floor_at_zero: true
+    state_ttl: 120
+    columns:
+      - { source: value, output: value_delta }
+
+output:
+  format: mfb
+  gcs_bucket: /data/test/
+  compress: gzip
+  shard_period: 60s
+  epoch_interval: 60s

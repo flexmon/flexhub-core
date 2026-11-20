@@ -1,0 +1,26 @@
+# Build context for crates/pyflex/examples/autonomous_rca_agent/Dockerfile.
+# BuildKit reads this INSTEAD of the repo-root .dockerignore. Paths are relative
+# to the CONTEXT ROOT (the repo root), not to this file.
+#
+# The whole crates/ tree is re-admitted because the cargo-chef planner runs
+# `cargo metadata` over the workspace, which validates every member's declared
+# targets. Everything else, including the 711 MB flex-local-demo/data/ tree,
+# stays out.
+*
+!Cargo.toml
+!Cargo.lock
+!crates/
+
+**/target/
+**/docs/
+**/testdata/
+**/.agents/
+**/.claude/
+**/.fastembed_cache/
+**/__pycache__/
+**/*.md
+
+# crates/pyflex/examples/autonomous_rca_agent/app/ is copied by the runtime
+# stage, so it must survive the `**/tests/` style exclusions above. Only the
+# Rust integration test directories are dropped.
+crates/*/tests/

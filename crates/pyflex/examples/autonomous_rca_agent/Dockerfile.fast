@@ -1,0 +1,8 @@
+ARG BASE_IMAGE
+FROM --platform=linux/amd64 $BASE_IMAGE
+
+# Fast-track build for iterating on the Python RCA scripts
+# Skips the 5-10 minute pyflex / flex-format Rust compilation step
+COPY app/ /app/app/
+
+CMD ["python", "/app/app/autonomous_rca.py"]

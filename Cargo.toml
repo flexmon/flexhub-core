@@ -1,0 +1,88 @@
+[workspace]
+members = [
+    "crates/flex-format",
+
+    "crates/flexstream-kafka-client",
+    "crates/flex-rca",
+    "crates/flexdb",
+    "crates/pyflex",
+    "crates/flexlog",
+    "crates/flexstream",
+]
+resolver = "2"
+
+[workspace.package]
+# The ENGINE version — this engine's own public numbering, which starts here at
+# 1.0.0. It is independent of any downstream distribution's release numbering,
+# and deliberately does not continue it. It moves on exactly one occasion: an
+# open-source publish. Do not bump it to match a product release; see
+# .github/workflows/github-actions.yml, job publish-opensource-branch.
+#
+# This number is load-bearing, not a label. Two consequences of changing it:
+#
+#   1. Every binary in a packaged build reports it. A distribution builds from a
+#      merged workspace whose root is THIS file (it layers only crate
+#      directories on top), and every crate uses `version.workspace = true`, so
+#      `env!("CARGO_PKG_VERSION")` resolves here even inside its own crates.
+#
+#   2. It invalidates persisted auto-tuning profiles. crates/flexstream/src/
+#      engine/auto_tuner.rs:288 gates a cached profile on exact string equality
+#      with this value, so a bump makes every pipeline re-calibrate on next
+#      start ("FlexStream version changed, will re-calibrate"). That is a
+#      graceful degradation, not a failure, but it is fleet-wide and it is the
+#      reason a product release must never reach for this number.
+version = "1.0.0"
+edition = "2021"
+authors  = ["Flex Ecosystem Contributors"]
+
+[workspace.dependencies]
+# ── Async ──
+tokio       = { version = "1" }
+futures     = "0.3"
+async-trait = "0.1"
+
+# ── Serialization ──
+serde      = { version = "1" }
+serde_json = "1"
+serde_yaml = "0.9"
+
+# ── Arrow ──
+arrow = { version = "54" }
+
+# ── HTTP ──
+reqwest = { version = "0.12" }
+
+# ── GCP Auth ──
+gcp_auth = "0.12"
+
+# ── Compression / Bytes ──
+flate2    = "1"
+bytes     = "1"
+byteorder = "1"
+base64    = "0.22"
+
+# ── SQL ──
+datafusion = "46"
+
+# ── Logging ──
+tracing            = "0.1"
+tracing-subscriber = { version = "0.3" }
+
+# ── Error handling ──
+anyhow    = "1"
+thiserror = "2"
+
+# ── Utils ──
+regex       = "1"
+urlencoding = "2"
+ahash       = "0.8"
+url         = "2"
+half        = "2"
+chrono      = { version = "0.4", features = ["serde"] }
+clap        = { version = "4", features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true

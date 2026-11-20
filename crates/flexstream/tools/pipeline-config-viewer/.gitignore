@@ -1,0 +1,3 @@
+# Custom/org-specific stage definitions — not part of the core visualizer.
+# Copy from your organization's overlay repo to use locally.
+js/custom-stages.js

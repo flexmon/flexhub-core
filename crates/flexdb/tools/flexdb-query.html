@@ -1,0 +1,1665 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>FlexDB Query Console + Viz</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  :root {
+    --bg: #0f1115; --panel: #171a21; --panel2: #1e222b; --border: #2a2f3a;
+    --text: #e6e9ef; --muted: #9aa4b2; --accent: #4f9cf9; --accent2: #2b6fd6;
+    --ok: #3fb950; --err: #f85149; --th: #232838; --row: #1a1e27; --rowalt: #161a22;
+    --null: #6b7280;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg:#f5f6f8; --panel:#fff; --panel2:#f0f2f5; --border:#d7dbe0;
+      --text:#1a1f28; --muted:#5b6472; --accent:#2b6fd6; --accent2:#1f5bb5;
+      --th:#eef1f6; --row:#fff; --rowalt:#f7f9fc; --null:#9aa4b2;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg); color: var(--text); height: 100vh; display: flex; flex-direction: column;
+  }
+  header {
+    padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  }
+  header h1 { font-size: 15px; margin: 0; font-weight: 600; letter-spacing: .3px; }
+  header h1 span { color: var(--accent); }
+  .endpoint { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 280px; }
+  .endpoint label { font-size: 12px; color: var(--muted); white-space: nowrap; }
+  input[type=text] {
+    flex: 1; background: var(--panel2); border: 1px solid var(--border); color: var(--text);
+    padding: 6px 9px; border-radius: 6px; font-size: 13px; font-family: ui-monospace, Menlo, Consolas, monospace;
+  }
+  input[type=text]:focus, textarea:focus { outline: none; border-color: var(--accent); }
+  main { flex: 1; display: flex; min-height: 0; }
+  .resizer { width: 5px; background: transparent; cursor: col-resize; flex-shrink: 0;
+    border-right: 1px solid var(--border); transition: background .15s; }
+  .resizer:hover, .resizer.dragging { background: var(--accent); border-color: var(--accent); }
+  .sidebar {
+    width: 230px; min-width: 150px; max-width: 600px; flex-shrink: 0;
+    background: var(--panel); border-right: 1px solid var(--border);
+    overflow-y: auto; padding: 8px; font-size: 12.5px; flex-shrink: 0;
+  }
+  .sidebar .hd { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .5px;
+    padding: 6px 4px; display: flex; justify-content: space-between; align-items: center; }
+  /* Collapsible schema group header */
+  .sidebar .schema-hd { display: flex; align-items: center; gap: 5px; cursor: pointer; user-select: none;
+    padding: 5px 6px; margin-top: 4px; border-radius: 5px; font-weight: 600; color: var(--accent);
+    font-family: ui-monospace, monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sidebar .schema-hd:hover { background: var(--panel2); }
+  .sidebar .schema-hd .arrow { display: inline-block; width: 10px; font-size: 10px; color: var(--muted);
+    transition: transform .12s ease; }
+  .sidebar .schema-hd.open .arrow { transform: rotate(90deg); }
+  .sidebar .schema-hd .count { color: var(--muted); font-weight: 400; font-size: 11px; margin-left: auto; }
+  .sidebar .schema-body { display: none; margin: 2px 0 2px 6px; border-left: 1px solid var(--border); padding-left: 4px; }
+  .sidebar .schema-body.open { display: block; }
+  /* Tables / Views tabs within a schema */
+  .sidebar .tabs { display: flex; gap: 4px; margin: 4px 4px 5px 2px; }
+  .sidebar .tab { flex: 1; text-align: center; padding: 3px 4px; border-radius: 5px; cursor: pointer;
+    font-size: 11px; color: var(--muted); background: var(--panel2); user-select: none; border: 1px solid transparent; }
+  .sidebar .tab:hover { color: var(--text); }
+  .sidebar .tab.active { color: var(--accent); border-color: var(--border); background: var(--bg); font-weight: 600; }
+  .sidebar .cat-list.hidden { display: none; }
+  .sidebar .empty-cat { color: var(--muted); font-size: 11px; padding: 4px 8px; font-style: italic; }
+  .sidebar .tbl { padding: 4px 8px; border-radius: 5px; cursor: pointer; font-family: ui-monospace, monospace;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: flex; align-items: center; gap: 6px; }
+  .sidebar .tbl:hover { background: var(--panel2); color: var(--accent); }
+  .sidebar .tbl .nm { overflow: hidden; text-overflow: ellipsis; }
+  .sidebar .tbl .cat-file { margin-left: auto; flex-shrink: 1; min-width: 0; font-size: 10px;
+    color: var(--muted); opacity: 0.65; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    max-width: 45%; }
+  .sidebar .tbl:hover .cat-file { opacity: 0.9; }
+  /* Catalog sources panel */
+  .cat-src { margin: 4px 0 4px; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+  .cat-src-hd { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .5px;
+    padding: 4px 6px 5px; display: flex; justify-content: space-between; align-items: center;
+    cursor: pointer; user-select: none; }
+  .cat-src-hd:hover { color: var(--text); }
+  .cat-src-body.hidden { display: none; }
+  /* Tree styles */
+  .cat-tree-node { font-family: ui-monospace, monospace; font-size: 11px; }
+  .cat-tree-row { display: flex; align-items: center; gap: 3px; padding: 2px 4px;
+    border-radius: 5px; cursor: pointer; }
+  .cat-tree-row:hover { background: var(--panel2); }
+  .cat-tree-toggle { flex-shrink: 0; width: 14px; text-align: center; color: var(--muted);
+    font-size: 10px; user-select: none; }
+  .cat-tree-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+  .cat-tree-badge { flex-shrink: 0; color: var(--muted); font-size: 10px;
+    background: var(--panel2); border-radius: 3px; padding: 0 4px; }
+  .cat-tree-schema { flex-shrink: 0; color: #a78bfa; font-size: 9px; border: 1px solid #a78bfa44;
+    border-radius: 3px; padding: 0 3px; opacity: .8; }
+  .cat-tree-err { flex-shrink: 0; color: #f87171; font-size: 10px; }
+  .cat-tree-children { padding-left: 14px; border-left: 1px solid var(--border); margin-left: 6px; }
+  .cat-tree-children.hidden { display: none; }
+  /* legacy flat item (kept for fallback) */
+  .cat-src-item { padding: 3px 8px; border-radius: 5px; font-family: ui-monospace, monospace;
+    font-size: 11px; display: flex; align-items: center; gap: 4px; cursor: pointer; }
+  .cat-src-item:hover { background: var(--panel2); }
+  .cat-src-item .cat-n { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+  .cat-src-item .cat-cnt { flex-shrink: 0; color: var(--muted); font-size: 10px;
+    background: var(--panel2); border-radius: 3px; padding: 0 4px; }
+  .sidebar .tbl .def-btn { margin-left: auto; flex-shrink: 0; font-size: 10px; color: var(--muted);
+    border: 1px solid var(--border); border-radius: 4px; padding: 0 5px; opacity: 0; }
+  .sidebar .tbl:hover .def-btn { opacity: 1; }
+  .sidebar .tbl .def-btn:hover { color: var(--accent); border-color: var(--accent); }
+  /* View-definition modal */
+  .modal-overlay { position: fixed; inset: 0; background: rgba(0,0,0,.55); display: flex;
+    align-items: center; justify-content: center; z-index: 100; }
+  .modal { background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+    width: min(860px, 92vw); max-height: 82vh; display: flex; flex-direction: column; box-shadow: 0 10px 40px rgba(0,0,0,.4); }
+  .modal-hd { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px;
+    border-bottom: 1px solid var(--border); font-weight: 600; font-family: ui-monospace, monospace; font-size: 13px; }
+  .modal-hd button { padding: 2px 9px; }
+  .modal pre { margin: 0; padding: 14px; overflow: auto; font-family: ui-monospace, Menlo, Consolas, monospace;
+    font-size: 13px; line-height: 1.5; white-space: pre; color: var(--text); }
+  .modal-ft { display: flex; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--border); }
+  .sidebar .tbl .view-tag { color: var(--muted); font-size: 10px; }
+  .content { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  .editor { padding: 0 10px 10px; background: var(--panel); }
+  textarea {
+    width: 100%; height: 120px; resize: none; background: var(--panel2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px; padding: 10px;
+    font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13.5px; line-height: 1.5;
+  }
+  /* ─── Query tab strip ─── */
+  .qtabs { display: flex; align-items: stretch; gap: 3px; padding: 6px 8px 0; background: var(--panel);
+    overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; flex-shrink: 0; }
+  .qtab { display: flex; align-items: center; gap: 6px; padding: 4px 7px 5px 10px;
+    border: 1px solid var(--border); border-bottom: none; border-radius: 6px 6px 0 0;
+    background: var(--panel2); color: var(--muted); font-size: 12px; cursor: pointer;
+    white-space: nowrap; max-width: 220px; user-select: none; }
+  .qtab:hover { color: var(--text); }
+  .qtab.active { background: var(--bg); color: var(--accent); font-weight: 600; }
+  .qtab .qt-name { overflow: hidden; text-overflow: ellipsis; }
+  /* Pulsing dot: this tab has a query in flight, even while you look at another. */
+  .qtab .qt-run { width: 6px; height: 6px; border-radius: 50%; background: var(--accent);
+    flex-shrink: 0; animation: qtpulse 1s ease-in-out infinite; }
+  @keyframes qtpulse { 50% { opacity: .2; } }
+  .qtab .qt-close { flex-shrink: 0; opacity: .45; font-size: 11px; line-height: 1;
+    padding: 2px 3px; border-radius: 3px; }
+  .qtab .qt-close:hover { opacity: 1; color: var(--err); background: var(--border); }
+  .qtab .qt-edit { background: var(--bg); border: 1px solid var(--accent); color: var(--text);
+    font-family: inherit; font-size: 12px; padding: 1px 4px; border-radius: 4px; width: 130px; }
+  .qtab-add { align-self: center; padding: 3px 10px; font-size: 14px; font-weight: 400;
+    border: 1px dashed var(--border); border-radius: 6px; background: transparent; color: var(--muted); }
+  .qtab-add:hover { color: var(--accent); border-color: var(--accent); background: transparent; }
+  /* ─── Horizontal splitter: drag to resize the query box ─── */
+  .hsplit { height: 7px; flex-shrink: 0; cursor: row-resize; position: relative;
+    background: var(--panel); border-bottom: 1px solid var(--border); transition: background .15s; }
+  .hsplit::after { content: ''; position: absolute; left: 50%; top: 2px; margin-left: -22px;
+    width: 44px; height: 3px; border-radius: 2px; background: var(--border); }
+  .hsplit:hover, .hsplit.dragging { background: var(--accent); }
+  .hsplit:hover::after, .hsplit.dragging::after { background: #fff; opacity: .75; }
+  .bar { display: flex; align-items: center; gap: 10px; margin-top: 8px; flex-wrap: wrap; }
+  button {
+    background: var(--accent); color: #fff; border: none; padding: 7px 16px; border-radius: 6px;
+    font-size: 13px; font-weight: 600; cursor: pointer;
+  }
+  button:hover { background: var(--accent2); }
+  button.ghost { background: transparent; color: var(--muted); border: 1px solid var(--border); }
+  button.ghost:hover { color: var(--text); border-color: var(--accent); background: transparent; }
+  button:disabled { opacity: .5; cursor: default; }
+  .hint { color: var(--muted); font-size: 12px; }
+  .status { padding: 6px 12px; font-size: 12.5px; border-bottom: 1px solid var(--border);
+    background: var(--panel); color: var(--muted); min-height: 30px; display: flex; align-items: center; gap: 14px; }
+  .status .ok { color: var(--ok); }
+  .status .err { color: var(--err); font-family: ui-monospace, monospace; }
+  /* Error log panel */
+  .err-log { border-top: 1px solid var(--border); background: var(--panel); max-height: 140px; overflow-y: auto; display: none; }
+  .err-log.visible { display: block; }
+  .err-log-hd { font-size: 11px; color: var(--err); padding: 4px 12px 2px;
+    display: flex; justify-content: space-between; align-items: center; position: sticky; top: 0;
+    background: var(--panel); border-bottom: 1px solid var(--border); }
+  .err-log-hd button { font-size: 10px; padding: 1px 6px; }
+  .err-log-entry { font-family: ui-monospace, monospace; font-size: 11.5px; padding: 4px 12px;
+    border-bottom: 1px solid var(--border); color: var(--muted); white-space: pre-wrap; word-break: break-all; }
+  .err-log-entry .ts { color: var(--null); margin-right: 8px; }
+  .err-log-entry .code { color: var(--err); margin-right: 6px; font-weight: 600; }
+  .err-log-entry .msg { color: var(--text); }
+  .results { flex: 1; overflow: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; font-family: ui-monospace, Menlo, Consolas, monospace; }
+  thead th {
+    position: sticky; top: 0; background: var(--th); text-align: left; padding: 7px 12px;
+    border-bottom: 2px solid var(--border); white-space: nowrap; font-weight: 600; position: relative;
+  }
+  thead th .idx { color: var(--muted); font-weight: 400; font-size: 10px; display: block; }
+  /* Drag handle on the right edge of each header cell to resize the column. */
+  thead th .col-resizer { position: absolute; top: 0; right: 0; width: 7px; height: 100%;
+    cursor: col-resize; user-select: none; }
+  thead th .col-resizer:hover, thead th .col-resizer.dragging { background: var(--accent); opacity: .6; }
+  tbody td { padding: 5px 12px; border-bottom: 1px solid var(--border); white-space: pre; max-width: 480px;
+    overflow: hidden; text-overflow: ellipsis; cursor: default; }
+  /* A column the user has resized: allow it to grow past the default cap. */
+  thead th.resized, tbody td.resized { max-width: none; overflow: visible; }
+  tbody td.copied { outline: 2px solid var(--ok); outline-offset: -2px; }
+  tbody tr:nth-child(even) { background: var(--rowalt); }
+  tbody tr:nth-child(odd) { background: var(--row); }
+  tbody tr:hover { background: var(--panel2); }
+  td.null { color: var(--null); font-style: italic; }
+  td.num { text-align: right; }
+  td.bool-t { color: var(--ok); }
+  td.bool-f { color: var(--err); }
+  /* ─── Viz ─── */
+  .viz-bar { display: flex; gap: 4px; padding: 5px 10px; border-bottom: 1px solid var(--border); background: var(--panel); }
+  .viz-tab { padding: 2px 12px; border-radius: 5px; border: 1px solid var(--border); font-size: 12px;
+    background: transparent; color: var(--muted); cursor: pointer; font-weight: 400; }
+  .viz-tab:hover { color: var(--text); border-color: var(--muted); background: transparent; }
+  .viz-tab.active { color: var(--accent); border-color: var(--accent); background: var(--panel2); font-weight: 600; }
+  .viz-panel { flex: 1; display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+  .viz-controls { display: flex; flex-wrap: wrap; gap: 10px; padding: 6px 12px; border-bottom: 1px solid var(--border);
+    background: var(--panel); font-size: 12px; align-items: center; }
+  .viz-controls label { color: var(--muted); font-size: 11px; }
+  .viz-controls select { background: var(--panel2); border: 1px solid var(--border); color: var(--text);
+    padding: 3px 6px; border-radius: 5px; font-size: 12px; }
+  .chart-wrap { flex: 1; position: relative; padding: 10px; min-height: 200px; }
+  #mapContainer { flex: 1; min-height: 300px; z-index: 0; }
+  .viz-ycols { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; max-width: 600px; }
+  .viz-ycols label { display: flex; align-items: center; gap: 3px; cursor: pointer; }
+  .chart-type-btns { display: flex; gap: 2px; }
+  .chart-type-btn { padding: 2px 8px; border-radius: 4px; border: 1px solid var(--border); font-size: 11px;
+    background: transparent; color: var(--muted); cursor: pointer; }
+  .chart-type-btn:hover { color: var(--text); background: transparent; }
+  .chart-type-btn.active { color: var(--accent); border-color: var(--accent); background: var(--panel2); }
+  .map-info { font-size: 11px; color: var(--muted); }
+  .empty { padding: 40px; text-align: center; color: var(--muted); }
+  kbd { background: var(--panel2); border: 1px solid var(--border); border-radius: 4px; padding: 1px 5px;
+    font-size: 11px; font-family: ui-monospace, monospace; }
+</style>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+</head>
+<body>
+<header>
+  <h1>Flex<span>DB</span> Query Console</h1>
+  <div class="endpoint">
+    <label>Endpoint</label>
+    <input type="text" id="endpoint" placeholder="http://host:8090" value="http://localhost:18090">
+  </div>
+</header>
+<main>
+  <div class="sidebar" id="sidebar">
+    <div id="catalogSources"></div>
+    <div class="hd">Tables <button class="ghost" id="refreshTables" style="padding:2px 8px;font-size:11px">↻</button></div>
+    <div id="tableList"><div class="hint" style="padding:6px">Click ↻ to load tables</div></div>
+  </div>
+  <div class="resizer" id="sidebarResizer"></div>
+  <div class="content">
+    <div class="qtabs" id="qtabs"></div>
+    <div class="editor">
+      <textarea id="sql" spellcheck="false" placeholder="SELECT * FROM ... LIMIT 100">-- Strongest winds in the hurricane — last 5 minutes (shard-pruned: reads only matching shards).
+-- latitude/longitude/altitude are each sensor's position: switch to the Map view to plot them.
+-- If the producer is stopped, widen the interval, e.g. INTERVAL '6 hours'.
+SELECT sensor_id,
+       sensor_model,
+       storm_band,
+       latitude,
+       longitude,
+       altitude,
+       ROUND(wind_speed_ms, 1)          AS wind_speed_ms,
+       ROUND(sea_level_pressure_hpa, 1) AS pressure_hpa
+FROM l1_iot
+WHERE _epoch_start >= now() - INTERVAL '5 minutes'
+  AND mission_state = 'tracking'
+ORDER BY wind_speed_ms DESC
+LIMIT 500</textarea>
+      <div class="bar">
+        <button id="run">▶ Run</button>
+        <button class="ghost" id="cancel" style="display:none">✕ Cancel</button>
+        <button class="ghost" id="csv">⭳ CSV</button>
+        <span class="hint"><kbd>Ctrl</kbd>+<kbd>Enter</kbd> run · <kbd>Alt</kbd>+<kbd>N</kbd> new tab · <kbd>Alt</kbd>+<kbd>1..9</kbd> switch · ctrl-click a table for a new tab</span>
+      </div>
+    </div>
+    <div class="hsplit" id="editorResizer" title="Drag to resize the query box · double-click to reset"></div>
+    <div class="status" id="status">Ready.</div>
+    <div class="err-log" id="errLog">
+      <div class="err-log-hd">
+        <span>Error log</span>
+        <button class="ghost" id="errLogClear" style="padding:1px 6px;font-size:10px">Clear</button>
+      </div>
+      <div id="errLogEntries"></div>
+    </div>
+    <div class="viz-bar" id="vizBar" style="display:none">
+      <button class="viz-tab active" data-view="table">⊞ Table</button>
+      <button class="viz-tab" data-view="chart">↗ Chart</button>
+      <button class="viz-tab" data-view="map">◎ Map</button>
+    </div>
+    <div class="results" id="results">
+      <div class="empty">Run a query to see results.</div>
+    </div>
+    <div id="chartPanel" class="viz-panel" style="display:none">
+      <div class="viz-controls" id="chartControls"><span style="color:var(--muted);font-size:12px">Run a query first.</span></div>
+      <div class="chart-wrap"><canvas id="chartCanvas"></canvas></div>
+    </div>
+    <div id="mapPanel" class="viz-panel" style="display:none">
+      <div class="viz-controls" id="mapControls"><span style="color:var(--muted);font-size:12px">Run a query first.</span></div>
+      <div id="mapContainer"></div>
+    </div>
+  </div>
+</main>
+<div id="defModal" class="modal-overlay" style="display:none">
+  <div class="modal">
+    <div class="modal-hd"><span id="defTitle">View definition</span><button class="ghost" id="defClose">✕</button></div>
+    <pre id="defBody"></pre>
+    <div class="modal-ft">
+      <button class="ghost" id="defCopy">⧉ Copy</button>
+      <button class="ghost" id="defOpen">↧ Load into editor</button>
+    </div>
+  </div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+// Accept either the base (http://host:8090) or the /query form your dashboard uses.
+const ep = () => $('endpoint').value.trim().replace(/\/query\/?$/, '').replace(/\/+$/, '');
+let lastResult = null;
+let lastSql = '';          // the SQL that produced lastResult, for H3 re-resolution
+let currentVizView = 'table';
+let chartInstance = null;
+let leafletMap = null;
+const VIZ_COLORS = ['#4f9cf9','#a78bfa','#34d399','#f87171','#fbbf24','#f472b6','#60a5fa','#86efac'];
+
+// persist endpoint/sql — URL params ?ep=, ?sql=, ?reset=1 take priority over localStorage and defaults
+const _urlParams = new URLSearchParams(location.search);
+const _urlEp  = _urlParams.get('ep');
+const _urlSql = _urlParams.get('sql');
+// ?reset=1 clears saved tab state so the textarea default (or ?sql=) is used fresh
+if (_urlParams.get('reset') === '1') {
+  localStorage.removeItem('flexdb_tabs');
+  localStorage.removeItem('flexdb_active_tab');
+  localStorage.removeItem('flexdb_sql');
+}
+// Served by FlexDB itself (FLEXDB_UI_DIR): the API is this page's own origin.
+const _servedEp = location.protocol.startsWith('http') ? location.origin : null;
+$('endpoint').value = _urlEp || _servedEp || localStorage.getItem('flexdb_ep') || $('endpoint').value;
+$('endpoint').addEventListener('change', () => localStorage.setItem('flexdb_ep', $('endpoint').value));
+
+function setStatus(html) { $('status').innerHTML = html; }
+
+// ─── Query tabs ──────────────────────────────────────────────────────────────
+// Each tab owns its SQL, its last result set, its status line, its viz view and
+// its own AbortController — so a four-second scan in one tab does not block
+// editing or running another, and switching back shows what that tab returned
+// rather than re-running it.
+//
+// Only the SQL is persisted. A result can be tens of megabytes, which blows the
+// ~5 MB localStorage quota and would silently drop every tab's text with it.
+const TABS_KEY = 'flexdb_tabs', ACTIVE_TAB_KEY = 'flexdb_active_tab';
+let tabs = [], activeTabId = null, tabSeq = 0, tabSaveTimer = null;
+
+function newTab(sql) {
+  return { id: ++tabSeq, name: '', custom: false, sql: sql || '',
+           result: null, lastSql: '', status: 'Ready.', vizView: 'table', abort: null };
+}
+
+function activeTab() { return tabs.find(t => t.id === activeTabId) || null; }
+
+// Unnamed tabs label themselves from the query's first FROM target, which is
+// almost always the thing you are actually looking at. Double-click to override.
+function tabLabel(t) {
+  if (t.custom && t.name) return t.name;
+  // Match the whole dotted reference, quoted or not, then keep the last part:
+  // "capacity_supply_silver"."l2_srm..." should label as the table, not the schema.
+  const IDENT = '(?:"[^"]+"|[A-Za-z_][\\w$]*)';
+  const m = new RegExp('\\bfrom\\s+(' + IDENT + '(?:\\s*\\.\\s*' + IDENT + ')*)', 'i').exec(t.sql || '');
+  if (m) {
+    const parts = m[1].match(new RegExp(IDENT, 'g')) || [];
+    const last = (parts.pop() || '').replace(/"/g, '').trim();
+    if (last) return last.slice(0, 26);
+  }
+  return 'Query ' + (tabs.indexOf(t) + 1);
+}
+
+function saveTabs() {
+  try {
+    localStorage.setItem(TABS_KEY, JSON.stringify(
+      tabs.map(t => ({ name: t.name, custom: t.custom, sql: t.sql }))));
+    localStorage.setItem(ACTIVE_TAB_KEY, String(tabs.findIndex(t => t.id === activeTabId)));
+  } catch { /* quota — keep working in memory rather than throwing mid-keystroke */ }
+}
+
+function renderTabs() {
+  const bar = $('qtabs');
+  bar.innerHTML = '';
+  tabs.forEach((t, i) => {
+    const el = document.createElement('div');
+    el.className = 'qtab' + (t.id === activeTabId ? ' active' : '');
+    el.title = `${i < 9 ? `Alt+${i + 1} · ` : ''}${(t.sql || '(empty)').slice(0, 300)}`;
+    if (t.abort) {
+      const dot = document.createElement('span');
+      dot.className = 'qt-run'; dot.title = 'query running';
+      el.appendChild(dot);
+    }
+    const nm = document.createElement('span');
+    nm.className = 'qt-name';
+    nm.textContent = tabLabel(t);
+    el.appendChild(nm);
+    if (tabs.length > 1) {
+      const cl = document.createElement('span');
+      cl.className = 'qt-close'; cl.textContent = '✕'; cl.title = 'Close tab (Alt+W)';
+      cl.addEventListener('click', e => { e.stopPropagation(); closeTab(t.id); });
+      el.appendChild(cl);
+    }
+    el.addEventListener('click', () => switchTab(t.id));
+    el.addEventListener('dblclick', e => { e.preventDefault(); startRename(t, nm); });
+    el.addEventListener('auxclick', e => {
+      if (e.button === 1) { e.preventDefault(); closeTab(t.id); }   // middle-click closes
+    });
+    bar.appendChild(el);
+  });
+  const add = document.createElement('button');
+  add.className = 'qtab-add'; add.textContent = '+'; add.title = 'New query tab (Alt+N)';
+  add.addEventListener('click', () => addTab(''));
+  bar.appendChild(add);
+}
+
+function startRename(t, nameEl) {
+  const input = document.createElement('input');
+  input.className = 'qt-edit';
+  input.value = t.custom ? t.name : tabLabel(t);
+  nameEl.replaceWith(input);
+  input.focus(); input.select();
+  // Enter/Escape both re-render, which detaches the input and fires blur — the
+  // latch keeps that trailing blur from committing a value Escape just cancelled.
+  let done = false;
+  const commit = keep => {
+    if (done) return;
+    done = true;
+    if (keep) {
+      const v = input.value.trim();
+      t.name = v; t.custom = !!v;   // clearing the box reverts to the derived label
+      saveTabs();
+    }
+    renderTabs();
+  };
+  input.addEventListener('keydown', e => {
+    e.stopPropagation();
+    if (e.key === 'Enter') commit(true);
+    if (e.key === 'Escape') commit(false);
+  });
+  input.addEventListener('blur', () => commit(true));
+  input.addEventListener('click', e => e.stopPropagation());
+  input.addEventListener('dblclick', e => e.stopPropagation());
+}
+
+function switchTab(id) {
+  const t = tabs.find(x => x.id === id);
+  if (!t || id === activeTabId) return;
+  activeTabId = id;
+  $('sql').value = t.sql;
+  $('status').innerHTML = t.status;
+  $('run').disabled = !!t.abort;
+  $('cancel').style.display = t.abort ? '' : 'none';
+  lastResult = t.result;
+  lastSql = t.lastSql;
+  // Start from the table view whatever the outgoing tab was showing — renderViz
+  // bails early on a 0-row result and would otherwise leave a stale chart panel
+  // visible over the incoming tab's results.
+  $('results').style.display = '';
+  $('chartPanel').style.display = 'none';
+  $('mapPanel').style.display = 'none';
+  $('vizBar').style.display = 'none';
+  currentVizView = 'table';
+  if (t.result) {
+    renderTable(t.result);
+    renderViz(t.result);                                                 // resets to table…
+    if (t.vizView && t.vizView !== 'table') activateVizTab(t.vizView);   // …then restore
+  } else {
+    $('results').innerHTML = '<div class="empty">Run a query to see results.</div>';
+  }
+  renderTabs();
+  saveTabs();
+  $('sql').focus();
+}
+
+function addTab(sql) {
+  const t = newTab(sql || '');
+  tabs.push(t);
+  activeTabId = null;          // force switchTab past its no-op guard
+  switchTab(t.id);
+}
+
+function closeTab(id) {
+  if (tabs.length <= 1) return;             // always keep one editor around
+  const i = tabs.findIndex(t => t.id === id);
+  if (i < 0) return;
+  if (tabs[i].abort) tabs[i].abort.abort();
+  const wasActive = tabs[i].id === activeTabId;
+  tabs.splice(i, 1);
+  if (wasActive) {
+    activeTabId = null;
+    switchTab(tabs[Math.min(i, tabs.length - 1)].id);
+  } else {
+    renderTabs();
+    saveTabs();
+  }
+}
+
+// Point the active tab at a query — used by the sidebar and the definition
+// modal, which previously wrote straight to the textarea.
+function setActiveSql(sql) {
+  const t = activeTab();
+  if (t) t.sql = sql;
+  $('sql').value = sql;
+  saveTabs();
+  renderTabs();
+}
+
+function loadTabs() {
+  // Always start with the demo query — do not restore stale tabs from localStorage.
+  const _t = newTab($('sql').value);
+  _t.name = 'demo'; _t.custom = true;
+  tabs = [_t];
+  const idx = parseInt(localStorage.getItem(ACTIVE_TAB_KEY), 10);
+  activeTabId = null;
+  switchTab(tabs[(idx >= 0 && idx < tabs.length) ? idx : 0].id);
+}
+
+// Typing updates the tab immediately; the label and localStorage lag behind by
+// a beat so we are not re-rendering the strip on every keystroke.
+$('sql').addEventListener('input', () => {
+  const t = activeTab();
+  if (!t) return;
+  t.sql = $('sql').value;
+  clearTimeout(tabSaveTimer);
+  tabSaveTimer = setTimeout(() => { saveTabs(); renderTabs(); }, 400);
+});
+
+function logError(code, message, detail) {
+  const log = $('errLog'), entries = $('errLogEntries');
+  log.classList.add('visible');
+  const ts = new Date().toISOString().replace('T', ' ').slice(0, 19);
+  const el = document.createElement('div');
+  el.className = 'err-log-entry';
+  el.innerHTML = `<span class="ts">${ts}</span>`
+    + (code ? `<span class="code">[${escapeHtml(String(code))}]</span>` : '')
+    + `<span class="msg">${escapeHtml(message)}</span>`
+    + (detail ? `\n${escapeHtml(detail)}` : '');
+  entries.prepend(el);   // newest first
+}
+
+$('errLogClear').addEventListener('click', () => {
+  $('errLogEntries').innerHTML = '';
+  $('errLog').classList.remove('visible');
+});
+
+async function runQuery() {
+  const tab = activeTab();
+  if (!tab) return;
+  const sql = $('sql').value.trim();
+  if (!sql) return;
+  tab.sql = $('sql').value;
+
+  // Cancel this tab's own in-flight query; other tabs keep running.
+  if (tab.abort) tab.abort.abort();
+  const abort = new AbortController();
+  tab.abort = abort;
+
+  // Results land in the tab that asked for them even if you have moved on, so
+  // every DOM write is gated on the tab still being the visible one.
+  const isActive = () => activeTabId === tab.id;
+  const tabStatus = html => { tab.status = html; if (isActive()) setStatus(html); };
+  const showEmpty = html => { if (isActive()) { $('results').innerHTML = html; $('vizBar').style.display = 'none'; } };
+
+  if (isActive()) { $('run').disabled = true; $('cancel').style.display = ''; }
+  renderTabs();
+  const t0 = performance.now();
+
+  // Live elapsed timer
+  let timerInterval = setInterval(() => {
+    const s = ((performance.now() - t0) / 1000).toFixed(1);
+    tabStatus(`Running… <span style="color:var(--muted)">${s}s</span>`);
+  }, 100);
+  tabStatus('Running…');
+
+  try {
+    const res = await fetch(ep() + '/query', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sql, format: 'json' }),
+      signal: abort.signal,
+    });
+    const ms = (performance.now() - t0).toFixed(0);
+    if (!res.ok) {
+      let body = await res.text().catch(() => '');
+      let msg = `HTTP ${res.status} ${res.statusText}`;
+      logError(res.status, msg, body ? body.slice(0, 400) : undefined);
+      tabStatus(`<span class="err">✗ ${escapeHtml(msg)}</span>`);
+      showEmpty('<div class="empty">Query failed — see error log below.</div>');
+      tab.result = null; if (isActive()) lastResult = null;
+      return;
+    }
+    const data = await res.json();
+    if (data.error) {
+      tabStatus(`<span class="err">✗ ${escapeHtml(data.error)}</span>`);
+      logError(null, data.error, `SQL: ${sql.slice(0, 200)}`);
+      showEmpty('<div class="empty">Query failed — see error log below.</div>');
+      tab.result = null; if (isActive()) lastResult = null;
+    } else {
+      tab.result = data;
+      tab.lastSql = sql;
+      if (isActive()) {
+        lastResult = data;
+        lastSql = sql;
+        renderTable(data);
+        renderViz(data);
+      }
+      const server = data.elapsed_ms ? `${data.elapsed_ms.toFixed(1)} ms server` : '';
+      tabStatus(`<span class="ok">✓ ${data.row_count ?? (data.rows||[]).length} rows</span> · ${server} · ${ms} ms total`);
+    }
+  } catch (e) {
+    if (e.name === 'AbortError') {
+      const s = ((performance.now() - t0) / 1000).toFixed(1);
+      tabStatus(`<span style="color:var(--muted)">Query cancelled after ${s}s</span>`);
+      showEmpty('<div class="empty">Query cancelled.</div>');
+    } else {
+      const hint = e.message === 'Failed to fetch' ? ' — server unreachable or CORS' : '';
+      logError('NET', e.message + hint, `Endpoint: ${ep()}`);
+      tabStatus(`<span class="err">✗ ${escapeHtml(e.message)}${escapeHtml(hint)}</span>`);
+    }
+  } finally {
+    clearInterval(timerInterval);
+    if (tab.abort === abort) tab.abort = null;
+    if (isActive()) { $('run').disabled = false; $('cancel').style.display = 'none'; }
+    renderTabs();
+  }
+}
+
+$('cancel').addEventListener('click', () => {
+  const t = activeTab();
+  if (t && t.abort) t.abort.abort();
+});
+
+function renderTable(data) {
+  const cols = data.columns || [];
+  const rows = data.rows || [];
+  if (!rows.length) { $('results').innerHTML = '<div class="empty">0 rows.</div>'; return; }
+  let h = '<table><thead><tr>';
+  cols.forEach((c, i) => h += `<th>${escapeHtml(c)}<span class="idx">${i}</span><span class="col-resizer" data-idx="${i}"></span></th>`);
+  h += '</tr></thead><tbody>';
+  for (const r of rows) {
+    h += '<tr>';
+    for (const v of r) h += cell(v);
+    h += '</tr>';
+  }
+  h += '</tbody></table>';
+  $('results').innerHTML = h;
+  wireColumnResize();
+  wireCellCopy();
+}
+
+// Drag a header's right-edge handle to widen/narrow that column. Applies the
+// width to the header + every cell in the column and lifts the truncation cap so
+// long values become fully visible.
+function wireColumnResize() {
+  document.querySelectorAll('#results th .col-resizer').forEach(rz => {
+    rz.addEventListener('mousedown', e => {
+      e.preventDefault();
+      const th = rz.parentElement;
+      const idx = +rz.dataset.idx;
+      const startX = e.pageX;
+      const startW = th.offsetWidth;
+      rz.classList.add('dragging');
+      const cells = document.querySelectorAll(`#results tbody tr`);
+      const apply = w => {
+        th.style.width = w + 'px'; th.classList.add('resized');
+        cells.forEach(tr => { const td = tr.children[idx]; if (td) { td.style.width = w + 'px'; td.classList.add('resized'); } });
+      };
+      const onMove = ev => apply(Math.max(40, startW + (ev.pageX - startX)));
+      const onUp = () => {
+        rz.classList.remove('dragging');
+        document.removeEventListener('mousemove', onMove);
+        document.removeEventListener('mouseup', onUp);
+      };
+      document.addEventListener('mousemove', onMove);
+      document.addEventListener('mouseup', onUp);
+    });
+  });
+}
+
+// Double-click any cell to copy its full value to the clipboard (handy for long
+// text you don't want to widen). Flashes the cell green.
+function wireCellCopy() {
+  document.querySelectorAll('#results tbody td').forEach(td => {
+    td.title = 'double-click to copy';
+    td.addEventListener('dblclick', () => {
+      const val = td.classList.contains('null') ? '' : td.textContent;
+      navigator.clipboard.writeText(val).then(() => {
+        td.classList.add('copied');
+        setTimeout(() => td.classList.remove('copied'), 600);
+      });
+    });
+  });
+}
+
+function cell(v) {
+  if (v === null || v === undefined) return '<td class="null">null</td>';
+  if (typeof v === 'boolean') return `<td class="bool-${v?'t':'f'}">${v}</td>`;
+  if (typeof v === 'number') return `<td class="num">${v}</td>`;
+  return `<td>${escapeHtml(String(v))}</td>`;
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+}
+
+// quote an identifier part only if needed (dashes, dots, etc.)
+function quoteIdent(s) { return /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(s) ? s : `"${s}"`; }
+
+async function loadTables() {
+  setStatus('Loading tables…');
+  try {
+    const res = await fetch(ep() + '/tables');
+    const data = await res.json();
+    const tables = (data.tables || []).slice();
+    // group by schema. The API gives us `schema` (namespace, may be absent),
+    // `table_name` (bare), and `name` (fully-qualified schema.table).
+    // Stash the full per-table metadata (columns, format, streaming) so the
+    // "cols" button can show a table's definition without another query.
+    tableMeta = {};
+    const groups = {};
+    const catCounts = {};
+    for (const t of tables) {
+      tableMeta[t.name] = t;
+      const schema = t.schema || (t.name.includes('.') ? t.name.split('.')[0] : '');
+      const bare = t.table_name || (t.schema ? t.name.slice(t.schema.length + 1) : t.name);
+      const isView = t.table_type === 'view';
+      (groups[schema] = groups[schema] || []).push({ bare, ref: t.name, isView, catalog: t.catalog_file, datasetPath: t.dataset_path || '' });
+      const cf = t.catalog_file || '';
+      if (cf) catCounts[cf] = (catCounts[cf] || 0) + 1;
+    }
+
+    // Catalog sources panel — fetch tree from backend and render it
+    fetchAndRenderCatalogTree(catCounts);
+    const schemas = Object.keys(groups).sort((a, b) => (a === '' ? 1 : b === '' ? -1 : a.localeCompare(b)));
+    // Remember which schemas the user expanded (collapsed by default) and which
+    // tab (tables|views) is active per schema.
+    const openSet = new Set(JSON.parse(localStorage.getItem('flexdb_open_schemas') || '[]'));
+    const tabState = JSON.parse(localStorage.getItem('flexdb_schema_tab') || '{}');
+
+    // render a single item row. Views get a "def" button (SQL definition);
+    // tables get a "cols" button (column schema / definition).
+    const renderItem = (item, schemaForQuery) => {
+      const ref = item.ref.includes('.')
+        ? item.ref.split('.').map(quoteIdent).join('.')
+        : quoteIdent(item.ref);
+      const defBtn = item.isView
+        ? `<span class="def-btn" data-kind="view" data-schema="${escapeHtml(schemaForQuery)}" data-name="${escapeHtml(item.bare)}" data-ref="${escapeHtml(item.ref)}" title="Show view definition (SQL)">def</span>`
+        : `<span class="def-btn" data-kind="table" data-ref="${escapeHtml(item.ref)}" title="Show table definition (columns)">cols</span>`;
+      const mfBtn = (!item.isView && item.datasetPath)
+        ? `<span class="def-btn" data-kind="manifest" data-dataset="${escapeHtml(item.datasetPath)}" data-table="${escapeHtml(item.bare)}" title="Show manifest.json">mf</span>`
+        : '';
+      // Show which catalog YAML declared this table (basename; full path on hover).
+      const catFull = item.catalog || '';
+      const catBase = catFull ? catFull.split('/').pop() : '';
+      const catTag = catBase
+        ? `<span class="cat-file" title="from catalog: ${escapeHtml(catFull)}">${escapeHtml(catBase)}</span>`
+        : '';
+      return `<div class="tbl" title="${escapeHtml(item.ref)}" data-ref="${escapeHtml(ref)}">`
+           + `<span class="nm">${escapeHtml(item.bare)}</span>${catTag}${mfBtn}${defBtn}</div>`;
+    };
+    const byName = (a, b) => a.bare.localeCompare(b.bare);
+
+    let html = '';
+    for (const s of schemas) {
+      const label = s || '(default)';
+      const isOpen = openSet.has(label);
+      const tbls = groups[s].filter(i => !i.isView).sort(byName);
+      const views = groups[s].filter(i => i.isView).sort(byName);
+      // default active tab: remembered, else 'tables' unless there are none
+      let active = tabState[label] || (tbls.length ? 'tables' : 'views');
+      if (active === 'tables' && !tbls.length && views.length) active = 'views';
+      if (active === 'views' && !views.length && tbls.length) active = 'tables';
+
+      const schemaForQuery = s || 'public';
+      const tblBody = tbls.length ? tbls.map(i => renderItem(i, schemaForQuery)).join('') : '<div class="empty-cat">no tables</div>';
+      const viewBody = views.length ? views.map(i => renderItem(i, schemaForQuery)).join('') : '<div class="empty-cat">no views</div>';
+
+      html += `<div class="schema-hd${isOpen ? ' open' : ''}" data-schema="${escapeHtml(label)}">`
+            + `<span class="arrow">▶</span><span>${escapeHtml(label)}</span>`
+            + `<span class="count">${tbls.length + views.length}</span></div>`
+            + `<div class="schema-body${isOpen ? ' open' : ''}" data-schema-body="${escapeHtml(label)}">`
+            +   `<div class="tabs">`
+            +     `<div class="tab${active === 'tables' ? ' active' : ''}" data-schema="${escapeHtml(label)}" data-tab="tables">Tables ${tbls.length}</div>`
+            +     `<div class="tab${active === 'views' ? ' active' : ''}" data-schema="${escapeHtml(label)}" data-tab="views">Views ${views.length}</div>`
+            +   `</div>`
+            +   `<div class="cat-list${active === 'tables' ? '' : ' hidden'}" data-schema="${escapeHtml(label)}" data-cat="tables">${tblBody}</div>`
+            +   `<div class="cat-list${active === 'views' ? '' : ' hidden'}" data-schema="${escapeHtml(label)}" data-cat="views">${viewBody}</div>`
+            + `</div>`;
+    }
+    $('tableList').innerHTML = html || '<div class="hint" style="padding:6px">No tables.</div>';
+
+    // Toggle a schema group open/closed and persist the set of open schemas.
+    document.querySelectorAll('.schema-hd').forEach(hd => hd.addEventListener('click', () => {
+      const label = hd.dataset.schema;
+      const body = document.querySelector(`.schema-body[data-schema-body="${CSS.escape(label)}"]`);
+      const nowOpen = !hd.classList.contains('open');
+      hd.classList.toggle('open', nowOpen);
+      if (body) body.classList.toggle('open', nowOpen);
+      const open = new Set(JSON.parse(localStorage.getItem('flexdb_open_schemas') || '[]'));
+      nowOpen ? open.add(label) : open.delete(label);
+      localStorage.setItem('flexdb_open_schemas', JSON.stringify([...open]));
+    }));
+
+    // Switch Tables/Views tab within a schema (persist per-schema choice).
+    document.querySelectorAll('.tab').forEach(tab => tab.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const label = tab.dataset.schema, cat = tab.dataset.tab;
+      const scope = tab.closest('.schema-body');
+      scope.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === cat));
+      scope.querySelectorAll('.cat-list').forEach(l => l.classList.toggle('hidden', l.dataset.cat !== cat));
+      const st = JSON.parse(localStorage.getItem('flexdb_schema_tab') || '{}');
+      st[label] = cat;
+      localStorage.setItem('flexdb_schema_tab', JSON.stringify(st));
+    }));
+
+    // Plain click replaces the current tab's query; ctrl/cmd-click opens the
+    // table in a new tab so you keep whatever you were working on.
+    document.querySelectorAll('.tbl').forEach(el => el.addEventListener('click', (e) => {
+      const sql = `SELECT * FROM ${el.dataset.ref} LIMIT 100`;
+      if (e.ctrlKey || e.metaKey) addTab(sql); else setActiveSql(sql);
+      runQuery();
+    }));
+
+    document.querySelectorAll('.def-btn').forEach(btn => btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (btn.dataset.kind === 'table') showTableColumns(btn.dataset.ref);
+      else if (btn.dataset.kind === 'manifest') showManifest(btn.dataset.dataset, btn.dataset.table);
+      else showViewDefinition(btn.dataset.schema, btn.dataset.name, btn.dataset.ref);
+    }));
+    const tableCount = tables.filter(t => t.table_type !== 'view').length;
+    const viewCount = tables.length - tableCount;
+    setStatus(`<span class="ok">✓ ${tableCount} tables, ${viewCount} views in ${schemas.length} schema(s)</span> · click a schema to expand`);
+  } catch (e) {
+    const hint = e.message === 'Failed to fetch' ? ' — server unreachable or restarting' : '';
+    logError('NET', e.message + hint, `Endpoint: ${ep()}/tables`);
+    setStatus(`<span class="err">✗ ${escapeHtml(e.message)}${escapeHtml(hint)}</span>`);
+  }
+}
+
+// Per-table metadata from /tables (columns, format, streaming), keyed by ref.
+let tableMeta = {};
+let defModalRef = '';
+let defModalKind = 'view';
+
+// Show a TABLE's definition (columns + types) in the modal — from the /tables
+// metadata already loaded, no extra query needed.
+function showTableColumns(ref) {
+  defModalRef = ref;
+  defModalKind = 'table';
+  $('defOpen').textContent = '↧ Load into editor';
+  $('defTitle').textContent = ref;
+  const t = tableMeta[ref];
+  if (!t) { $('defBody').textContent = '(no metadata for this table)'; $('defModal').style.display = 'flex'; return; }
+  const cols = t.columns || [];
+  // Arrow renders a list type as the full Field debug struct — 110+ chars of
+  // nullable/dict_id/metadata noise that pushes DESCRIPTION off-screen. Show
+  // just the element type; display only, the server value is untouched.
+  const prettyType = (s) => (s || '').replace(
+    /List\(Field \{[\s\S]*?data_type:\s*([A-Za-z0-9_]+)[\s\S]*?\}\)/g,
+    (_, elem) => `List(${elem})`);
+  // Header labels participate in the width calc so the rule lines up even for
+  // a table whose longest column name is shorter than the word "COLUMN".
+  const w = cols.reduce((m, c) => Math.max(m, c.name.length), 'COLUMN'.length);
+  const wt = cols.reduce((m, c) => Math.max(m, prettyType(c.type).length), 'TYPE'.length);
+  let hdr = `-- ${ref}`;
+  const bits = [t.table_type, t.format].filter(Boolean);
+  if (bits.length) hdr += `\n-- ${bits.join(' · ')}`;
+  if (t.entity_count) hdr += ` · ${t.entity_count} entities`;
+  // Column-header row. DESCRIPTION only appears when at least one column has
+  // one, so tables without descriptions keep the narrower two-column layout.
+  const hasDesc = cols.some(c => c.description);
+  const colHead = `  ${'COLUMN'.padEnd(w)}  ${'TYPE'.padEnd(wt)}${hasDesc ? '  DESCRIPTION' : ''}`;
+  const colRule = `  ${'─'.repeat(w)}  ${'─'.repeat(wt)}${hasDesc ? '  ───────────' : ''}`;
+  let body = hdr + `\n\n` + (cols.length
+    ? [colHead, colRule].concat(cols.map(c => {
+        const line = `  ${c.name.padEnd(w)}  ${prettyType(c.type).padEnd(wt)}`;
+        return c.description ? `${line}  -- ${c.description}` : line;
+      })).join('\n')
+    : '(no columns reported)');
+  if (t.streaming) {
+    const s = t.streaming;
+    body += `\n\n-- streaming: live ${s.live_ttl}/${s.live_interval_s}s, merged ${s.merged_ttl}/${s.merged_interval_s}s`;
+  }
+  if (t.catalog_file) {
+    body += `\n\n-- catalog: ${t.catalog_file}`;
+  }
+  $('defBody').textContent = body;
+  $('defModal').style.display = 'flex';
+}
+
+// Fetch a view's SQL from information_schema.views and show it in the modal.
+async function showViewDefinition(schema, name, ref) {
+  defModalRef = ref;
+  defModalKind = 'view';
+  $('defOpen').textContent = '↧ Load into editor';
+  $('defTitle').textContent = ref;
+  $('defBody').textContent = 'Loading…';
+  $('defModal').style.display = 'flex';
+  const esc = s => String(s).replace(/'/g, "''");
+  const sql = `SELECT definition FROM information_schema.views `
+            + `WHERE table_name = '${esc(name)}' AND table_schema = '${esc(schema)}'`;
+  try {
+    const res = await fetch(ep() + '/query', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sql, format: 'json' })
+    });
+    const data = await res.json();
+    if (data.error) { $('defBody').textContent = 'Error: ' + data.error; return; }
+    const def = (data.rows && data.rows[0] && data.rows[0][0]);
+    const t = tableMeta[ref];
+    const catalogNote = (t && t.catalog_file) ? `\n\n-- catalog: ${t.catalog_file}` : '';
+    $('defBody').textContent = def
+      ? def + catalogNote
+      : '(no definition stored — the FlexDB build serving this endpoint predates view-definition support)';
+  } catch (e) {
+    $('defBody').textContent = 'Error: ' + e.message;
+  }
+}
+function hideDefModal() { $('defModal').style.display = 'none'; }
+$('defClose').addEventListener('click', hideDefModal);
+$('defModal').addEventListener('click', e => { if (e.target === $('defModal')) hideDefModal(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') hideDefModal(); });
+$('defCopy').addEventListener('click', () => {
+  navigator.clipboard.writeText($('defBody').textContent).then(() => {
+    const b = $('defCopy'); const t = b.textContent; b.textContent = '✓ Copied'; setTimeout(() => b.textContent = t, 1200);
+  });
+});
+$('defOpen').addEventListener('click', () => {
+  if (defModalKind === 'catalog') {
+    navigator.clipboard.writeText($('defBody').textContent).then(() => {
+      const b = $('defOpen'); const t = b.textContent; b.textContent = '✓ Copied path';
+      setTimeout(() => b.textContent = t, 1200);
+    });
+    return;
+  }
+  if (defModalKind === 'table') {
+    // Build a SELECT of the table's columns rather than dumping the schema text.
+    const t = tableMeta[defModalRef];
+    const refQ = defModalRef.includes('.')
+      ? defModalRef.split('.').map(quoteIdent).join('.')
+      : quoteIdent(defModalRef);
+    const colList = (t && t.columns && t.columns.length)
+      ? t.columns.map(c => quoteIdent(c.name)).join(', ')
+      : '*';
+    setActiveSql(`SELECT ${colList} FROM ${refQ} LIMIT 100`);
+  } else {
+    setActiveSql($('defBody').textContent);
+  }
+  hideDefModal();
+});
+
+// ─── Catalog tree ────────────────────────────────────────────────────────────
+
+async function fetchAndRenderCatalogTree(catCounts) {
+  if (!Object.keys(catCounts).length) { $('catalogSources').innerHTML = ''; return; }
+  const prevHidden = $('catalogSources').querySelector('#catSrcBody.hidden') !== null;
+  // Render loading placeholder immediately; swap in tree when backend responds.
+  const totalTables = Object.values(catCounts).reduce((a, b) => a + b, 0);
+  const wrapper = `<div class="cat-src">
+    <div class="cat-src-hd" id="catSrcToggle">Catalog sources <span>${totalTables}</span></div>
+    <div class="cat-src-body${prevHidden ? ' hidden' : ''}" id="catSrcBody">
+      <div id="catTreeMount" style="padding:4px 6px;color:var(--muted);font-size:11px">Loading tree…</div>
+    </div></div>`;
+  $('catalogSources').innerHTML = wrapper;
+  $('catSrcToggle').addEventListener('click', () => $('catSrcBody').classList.toggle('hidden'));
+
+  loadCatalogFileIds();
+
+  try {
+    const res = await fetch(ep() + '/catalog/tree');
+    if (!res.ok) throw new Error(await res.text());
+    const tree = await res.json();
+    const mount = $('catTreeMount');
+    if (mount) mount.replaceWith(renderCatalogTreeNode(tree, catCounts, true));
+  } catch (e) {
+    const mount = $('catTreeMount');
+    if (mount) mount.textContent = 'Tree unavailable — ' + e.message;
+  }
+}
+
+// path -> id for the files the catalog references, from GET /catalog/files.
+// Lets us read a file by id instead of handing the server back a path.
+const catalogFileIds = new Map();
+
+async function loadCatalogFileIds() {
+  try {
+    const res = await fetch(ep() + '/catalog/files');
+    if (!res.ok) return;
+    const { files } = await res.json();
+    catalogFileIds.clear();
+    for (const f of files || []) catalogFileIds.set(f.path, f.id);
+  } catch {
+    // Older server without /catalog/files — fetchCatalogFile falls back below.
+  }
+}
+
+// Read one catalog file or manifest. Prefers /catalog/files/{id}; falls back to
+// the older /catalog/source?path= for servers that predate the id endpoint.
+async function fetchCatalogFile(path) {
+  const id = catalogFileIds.get(path);
+  if (id) return fetch(ep() + '/catalog/files/' + encodeURIComponent(id));
+  return fetch(ep() + '/catalog/source?path=' + encodeURIComponent(path));
+}
+
+function renderCatalogTreeNode(node, catCounts, isRoot) {
+  const hasChildren = node.children && node.children.length > 0;
+  const base = node.path.split('/').pop();
+  const tableCount = catCounts[node.path] || 0;
+  // Count tables from this node + all descendants for root display
+  function countDescendants(n) {
+    return (catCounts[n.path] || 0) + (n.children || []).reduce((s, c) => s + countDescendants(c), 0);
+  }
+  const totalCount = isRoot ? countDescendants(node) : tableCount;
+
+  const wrap = document.createElement('div');
+  wrap.className = 'cat-tree-node';
+
+  const row = document.createElement('div');
+  row.className = 'cat-tree-row';
+  row.title = node.path;
+
+  const toggle = document.createElement('span');
+  toggle.className = 'cat-tree-toggle';
+  toggle.textContent = hasChildren ? '▾' : ' ';
+  row.appendChild(toggle);
+
+  const nameEl = document.createElement('span');
+  nameEl.className = 'cat-tree-name';
+  nameEl.textContent = base;
+  row.appendChild(nameEl);
+
+  if (node.schema) {
+    const sc = document.createElement('span');
+    sc.className = 'cat-tree-schema';
+    sc.textContent = node.schema;
+    sc.title = 'schema override';
+    row.appendChild(sc);
+  }
+  if (node.error) {
+    const err = document.createElement('span');
+    err.className = 'cat-tree-err';
+    err.textContent = '✕';
+    err.title = node.error;
+    row.appendChild(err);
+  }
+
+  const badge = document.createElement('span');
+  badge.className = 'cat-tree-badge';
+  badge.textContent = isRoot ? totalCount : tableCount;
+  row.appendChild(badge);
+
+  // click on the row (but not the toggle) → show catalog source
+  row.addEventListener('click', (e) => {
+    if (e.target === toggle) return;
+    showCatalogSource(node.path);
+  });
+
+  wrap.appendChild(row);
+
+  if (hasChildren) {
+    const childrenEl = document.createElement('div');
+    childrenEl.className = 'cat-tree-children';
+    for (const child of node.children) {
+      childrenEl.appendChild(renderCatalogTreeNode(child, catCounts, false));
+    }
+    wrap.appendChild(childrenEl);
+    toggle.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const collapsed = childrenEl.classList.toggle('hidden');
+      toggle.textContent = collapsed ? '▸' : '▾';
+    });
+  }
+
+  return wrap;
+}
+
+async function showManifest(datasetPath, tableName) {
+  const base = datasetPath.replace(/\/+$/, '');
+  const folderName = base.split('/').pop();
+  // Probe in the same order the server does (catalog/mod.rs): the manifest is
+  // named after the *dataset*, not the folder, whenever one folder holds several
+  // — country_geometry.manifest.json in data/region/ is the case that exposed
+  // this. Folder-name last, for feeds that name the file after the pipeline.
+  const candidates = [
+    ...(tableName ? [base + '/' + tableName + '.manifest.json'] : []),
+    base + '/manifest.json',
+    ...(tableName ? [base + '/' + tableName + '-late.manifest.json'] : []),
+    base + '/' + folderName + '.manifest.json',
+  ].filter((p, i, a) => a.indexOf(p) === i);
+
+  $('defTitle').textContent = 'manifest.json';
+  $('defBody').textContent = `Loading …`;
+  $('defModal').style.display = 'flex';
+  $('defOpen').textContent = '⧉ Copy path';
+  defModalKind = 'catalog';
+  defModalRef = candidates[0];
+
+  const render = (path, text) => {
+    defModalRef = path;
+    try { $('defBody').textContent = `# ${path}\n\n` + JSON.stringify(JSON.parse(text), null, 2); }
+    catch { $('defBody').textContent = `# ${path}\n\n${text}`; }
+  };
+
+  let refused = false;   // saw a 403 — the name may well exist, just not allow-listed
+  for (const manifestPath of candidates) {
+    try {
+      const res = await fetchCatalogFile(manifestPath);
+      const text = await res.text();
+      // 404 — no such object, try the next name.
+      // 403 — the object may exist but is not on the server's allow-list:
+      //       build_catalog_files() only registers the two folder-derived names,
+      //       so a dataset-named manifest lands here. Fall through to /data.
+      if (res.status === 404) continue;
+      if (res.status === 403) { refused = true; continue; }
+      if (!res.ok) {
+        defModalRef = manifestPath;
+        let msg = text; try { msg = JSON.parse(text).error || text; } catch {}
+        $('defBody').textContent = `Error: ${msg}`;
+      } else {
+        render(manifestPath, text);
+      }
+      return;
+    } catch (e) {
+      $('defBody').textContent = `Error: ${e.message}`;
+      return;
+    }
+  }
+
+  // Fallback: the /data proxy reads straight from FLEXDB_DATA_DIR with no
+  // allow-list, so it can serve a manifest /catalog/source refuses. Only works
+  // when the dataset sits under that root — the usual gs://<bucket>/data.
+  let proxyErr = '';
+  for (const manifestPath of candidates) {
+    const rel = manifestPath.replace(/^gs:\/\/[^/]+\/data\//, '');
+    if (rel === manifestPath) continue;
+    try {
+      const res = await fetch(ep() + '/data/' + rel);
+      if (res.ok) { render(manifestPath, await res.text()); return; }
+      // 503 means the server has no root store at all — that is a server
+      // configuration problem, not a missing manifest, so say so rather than
+      // letting it look like the file does not exist.
+      if (res.status === 503) {
+        const t = await res.text();
+        try { proxyErr = JSON.parse(t).error || t; } catch { proxyErr = t; }
+        break;
+      }
+    } catch (e) { proxyErr = e.message; break; }
+  }
+
+  let msg = `Error: could not read a manifest for ${base}/\n\nTried:\n`
+    + candidates.map(c => '  ' + c.split('/').pop()).join('\n');
+  if (refused) {
+    msg += `\n\nThe server refused at least one of these with 403 — the file is not on`
+         + `\n/catalog/files. Reading it needs the /data proxy.`;
+  }
+  if (proxyErr) msg += `\n\n/data proxy: ${proxyErr}`;
+  $('defBody').textContent = msg;
+}
+
+async function showCatalogSource(path) {
+  $('defTitle').textContent = path.split('/').pop();
+  $('defBody').textContent = `Loading ${path} …`;
+  $('defModal').style.display = 'flex';
+  $('defOpen').textContent = '⧉ Copy path';
+  defModalKind = 'catalog';
+  defModalRef = path;
+  try {
+    const res = await fetchCatalogFile(path);
+    const text = await res.text();
+    if (!res.ok) {
+      let msg = text;
+      try { msg = JSON.parse(text).error || text; } catch {}
+      $('defBody').textContent = `Error: ${msg}`;
+    } else {
+      $('defBody').textContent = `# ${path}\n\n${text}`;
+    }
+  } catch (e) {
+    $('defBody').textContent = `Error: ${e.message}`;
+  }
+}
+
+function downloadCsv() {
+  if (!lastResult || !lastResult.rows) { setStatus('<span class="err">Nothing to export.</span>'); return; }
+  const esc = v => v === null || v === undefined ? '' :
+    (/[",\n]/.test(String(v)) ? '"' + String(v).replace(/"/g,'""') + '"' : String(v));
+  const lines = [lastResult.columns.join(',')];
+  for (const r of lastResult.rows) lines.push(r.map(esc).join(','));
+  const blob = new Blob([lines.join('\n')], { type: 'text/csv' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'flexdb-result.csv';
+  a.click();
+}
+
+// ─── Visualization ───────────────────────────────────────────────────────────
+
+function activateVizTab(view) {
+  currentVizView = view;
+  const t = activeTab();
+  if (t) t.vizView = view;       // remember per tab, so switching back restores it
+  $('results').style.display = view === 'table' ? '' : 'none';
+  $('chartPanel').style.display = view === 'chart' ? 'flex' : 'none';
+  $('mapPanel').style.display = view === 'map' ? 'flex' : 'none';
+  $('vizBar').querySelectorAll('.viz-tab').forEach(t => t.classList.toggle('active', t.dataset.view === view));
+  if (view === 'chart') renderChart();
+  if (view === 'map') { renderMap(); if (leafletMap) setTimeout(() => leafletMap.invalidateSize(), 60); }
+}
+
+$('vizBar').querySelectorAll('.viz-tab').forEach(t => t.addEventListener('click', () => activateVizTab(t.dataset.view)));
+
+function renderViz(data) {
+  const rows = data.rows || [];
+  if (!rows.length) { $('vizBar').style.display = 'none'; return; }
+  // Reset to table view on new query
+  currentVizView = 'table';
+  const activeT = activeTab();
+  if (activeT) activeT.vizView = 'table';
+  $('results').style.display = '';
+  $('chartPanel').style.display = 'none';
+  $('mapPanel').style.display = 'none';
+  $('vizBar').querySelectorAll('.viz-tab').forEach(t => t.classList.toggle('active', t.dataset.view === 'table'));
+  $('vizBar').style.display = '';
+  buildChartControls(data);
+  buildMapControls(data);
+}
+
+function buildChartControls(data) {
+  const cols = data.columns || [];
+  const rows = data.rows || [];
+  const numericCols = cols.filter((_, i) => rows.some(r => typeof r[i] === 'number'));
+  const tsIdx = cols.findIndex(c => /time|timestamp|ts|date|epoch|window/i.test(c));
+  const defaultX = cols[tsIdx >= 0 ? tsIdx : 0] || '';
+
+  const xOpts = cols.map(c => `<option${c===defaultX?' selected':''}>${escapeHtml(c)}</option>`).join('');
+  let yBoxes = '';
+  numericCols.slice(0, 12).forEach((c, i) => {
+    const idx = cols.indexOf(c);
+    const color = VIZ_COLORS[i % VIZ_COLORS.length];
+    yBoxes += `<label><input type="checkbox" value="${idx}"${i<4?' checked':''}> <span style="color:${color}">${escapeHtml(c)}</span></label>`;
+  });
+
+  $('chartControls').innerHTML =
+    `<label>X</label><select id="chartX">${xOpts}</select>`
+    + `<label>Y</label><div class="viz-ycols" id="chartYCols">${yBoxes || '<span style="color:var(--muted)">no numeric cols</span>'}</div>`
+    + `<div class="chart-type-btns">`
+    +   `<button class="chart-type-btn active" data-ct="line">Line</button>`
+    +   `<button class="chart-type-btn" data-ct="bar">Bar</button>`
+    +   `<button class="chart-type-btn" data-ct="scatter">Scatter</button>`
+    + `</div>`;
+
+  $('chartControls').querySelectorAll('.chart-type-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      $('chartControls').querySelectorAll('.chart-type-btn').forEach(b => b.classList.toggle('active', b===btn));
+      renderChart();
+    });
+  });
+  $('chartX').addEventListener('change', renderChart);
+  $('chartYCols').addEventListener('change', renderChart);
+}
+
+function renderChart() {
+  if (!lastResult || currentVizView !== 'chart') return;
+  const cols = lastResult.columns || [];
+  const rows = lastResult.rows || [];
+  const xIdx = cols.indexOf($('chartX').value);
+  const yIdxs = [...$('chartYCols').querySelectorAll('input:checked')].map(cb => +cb.value);
+  const chartType = ($('chartControls').querySelector('.chart-type-btn.active') || {}).dataset?.ct || 'line';
+  if (!yIdxs.length) return;
+
+  const isScatter = chartType === 'scatter';
+  const datasets = yIdxs.map((yi, i) => {
+    const color = VIZ_COLORS[i % VIZ_COLORS.length];
+    return {
+      label: cols[yi],
+      data: isScatter ? rows.map(r => ({x: r[xIdx], y: r[yi]})) : rows.map(r => r[yi]),
+      borderColor: color,
+      backgroundColor: chartType === 'bar' ? color + 'aa' : color + '22',
+      pointRadius: rows.length > 500 ? 0 : 3,
+      borderWidth: 2, tension: 0.2,
+    };
+  });
+
+  if (chartInstance) { chartInstance.destroy(); chartInstance = null; }
+  chartInstance = new Chart($('chartCanvas').getContext('2d'), {
+    type: isScatter ? 'scatter' : chartType,
+    data: isScatter ? {datasets} : {labels: rows.map(r => r[xIdx]), datasets},
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      animation: {duration: rows.length > 1000 ? 0 : 300},
+      plugins: {
+        legend: {labels: {color:'#9aa4b2', font:{size:11}, boxWidth:12}},
+        tooltip: {mode: isScatter?'nearest':'index', intersect:false,
+          callbacks: {title: items => String(items[0]?.label??'').slice(0,60)}},
+      },
+      scales: {
+        x: {ticks:{color:'#9aa4b2',maxTicksLimit:10,maxRotation:30,font:{size:10}}, grid:{color:'#2a2f3a'}},
+        y: {ticks:{color:'#9aa4b2',font:{size:10}}, grid:{color:'#2a2f3a'}},
+      },
+    },
+  });
+}
+
+// ─── WKT areal geometry ──────────────────────────────────────────────────────
+// Anything that returns a WKT POLYGON/MULTIPOLYGON string can be drawn: the
+// exact stored boundary via st_geom_to_wkt(geometry), and the H3 covering that
+// the join actually uses via h3_boundary_wkt(cell). Plotting both at once is
+// the clearest way to see what a polyfill is.
+const WKT_AREAL = /^\s*(MULTI)?POLYGON\s*[(Z ]/i;
+
+// Split a WKT body into nested arrays by walking its parentheses. Leaves are
+// "x y" coordinate strings, so a POLYGON yields [ring...] and a MULTIPOLYGON
+// yields [polygon...] one level deeper.
+function wktParens(s, pos) {
+  const out = [];
+  let buf = '';
+  pos++; // step over the opening paren
+  while (pos < s.length) {
+    const c = s[pos];
+    if (c === '(') {
+      const [child, next] = wktParens(s, pos);
+      out.push(child); pos = next;
+    } else if (c === ')') {
+      if (buf.trim()) out.push(buf.trim());
+      return [out, pos + 1];
+    } else if (c === ',') {
+      if (buf.trim()) out.push(buf.trim());
+      buf = ''; pos++;
+    } else { buf += c; pos++; }
+  }
+  if (buf.trim()) out.push(buf.trim());
+  return [out, pos];
+}
+
+// → array of polygons, each an array of rings, each an array of [lat, lng].
+// WKT orders coordinates x y (lng lat); Leaflet wants lat lng.
+function parseWktAreal(wkt) {
+  if (typeof wkt !== 'string' || !WKT_AREAL.test(wkt)) return [];
+  const isMulti = /^\s*MULTIPOLYGON/i.test(wkt);
+  const open = wkt.indexOf('(');
+  if (open < 0) return [];
+  const [tree] = wktParens(wkt, open);
+  const polys = isMulti ? tree : [tree];
+  const toRing = ring => ring.map(pt => {
+    const [x, y] = String(pt).trim().split(/[\s]+/);
+    return [parseFloat(y), parseFloat(x)];
+  }).filter(p => Number.isFinite(p[0]) && Number.isFinite(p[1]));
+  return polys
+    .map(p => (Array.isArray(p) ? p : []).map(toRing).filter(r => r.length >= 3))
+    .filter(p => p.length);
+}
+
+// A raw GeoArrow column arrives as nested JSON arrays bottoming out in [x, y],
+// so region_geometry can be plotted straight from SELECT * with no
+// st_geom_to_wkt() round trip. Depth 3 is a polygon (rings), depth 4 a
+// multipolygon.
+function coordDepth(v) {
+  let d = 0, cur = v;
+  while (Array.isArray(cur)) {
+    if (cur.length === 2 && typeof cur[0] === 'number' && typeof cur[1] === 'number') return d + 1;
+    d++;
+    cur = cur.find(x => x != null);
+    if (cur === undefined) return -1;
+  }
+  return -1;
+}
+
+function parseGeoArrowAreal(v) {
+  const depth = coordDepth(v);
+  if (depth !== 3 && depth !== 4) return [];
+  const polys = depth === 4 ? v : [v];
+  const toRing = ring => (ring || [])
+    .filter(p => Array.isArray(p) && typeof p[0] === 'number' && typeof p[1] === 'number')
+    .map(p => [p[1], p[0]]);          // GeoArrow is (x, y); Leaflet wants (lat, lng)
+  return (polys || [])
+    .map(p => (Array.isArray(p) ? p : []).map(toRing).filter(r => r.length >= 3))
+    .filter(p => p.length);
+}
+
+/// Either representation: a WKT string, or a raw GeoArrow nested array.
+function parseAreal(v) {
+  if (typeof v === 'string') return parseWktAreal(v);
+  if (Array.isArray(v)) return parseGeoArrowAreal(v);
+  return [];
+}
+
+// ─── H3 cells ────────────────────────────────────────────────────────────────
+// An H3 cell arrives as a UInt64 — a res-5 cell is ~6e17, two orders of
+// magnitude past Number.MAX_SAFE_INTEGER — so the value JSON.parse hands us is
+// ALREADY rounded and cannot be turned back into a hexagon in the browser.
+// (600215160929386495 parses as ...386500.) The boundary is therefore resolved
+// on the server, where the u64 is still intact, by re-running the query as a
+// subquery under h3_boundary_wkt(). A hex-string cell column works too and
+// takes the same path, so there is one code path rather than two.
+const H3_MAX_CELLS = 4000;
+let h3Cache = { key: null, polys: [], truncated: false };
+
+function looksLikeH3(v) {
+  // Every valid cell has the reserved high bit clear and mode == 1, which pins
+  // the top byte to 0x08 — so the u64 lies in [0x0800…, 0x08ff…], i.e.
+  // 5.76e17 to 6.49e17, whatever the resolution.
+  if (typeof v === 'number') return Number.isInteger(v) && v >= 5.76e17 && v <= 6.49e17;
+  if (typeof v === 'string') return /^8[0-9a-f]{14,15}$/i.test(v);
+  return false;
+}
+
+async function resolveH3Cells(colName) {
+  const key = lastSql + '\u0000' + colName;
+  if (h3Cache.key === key) return h3Cache;
+  const inner = lastSql.replace(/;\s*$/, '');
+  const sql = `SELECT DISTINCT h3_boundary_wkt("${colName.replace(/"/g, '""')}") AS wkt`
+            + ` FROM (${inner}) LIMIT ${H3_MAX_CELLS}`;
+  const res = await fetch(ep() + '/query', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sql, format: 'json' }),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
+  const data = await res.json();
+  if (data.error) throw new Error(data.error);
+  const rows = data.rows || [];
+  const polys = [];
+  for (const r of rows) for (const p of parseAreal(r[0])) polys.push(p);
+  h3Cache = { key, polys, truncated: rows.length >= H3_MAX_CELLS };
+  return h3Cache;
+}
+
+function buildMapControls(data) {
+  const cols = data.columns || [];
+  const rows = data.rows || [];
+  const latIdx = cols.findIndex(c => /^lat(itude)?$/i.test(c));
+  const lonIdx = cols.findIndex(c => /^lo?ng?(itude)?$/i.test(c));
+  // Detect a boundary column by its values, not its name: st_geom_to_wkt,
+  // h3_boundary_wkt and a bare geometry column all get aliased to anything.
+  const geomIdx = cols.findIndex((_, i) => rows.some(r =>
+    (typeof r[i] === 'string' && WKT_AREAL.test(r[i])) ||
+    (Array.isArray(r[i]) && coordDepth(r[i]) >= 3)));
+  // H3 columns are offered but never preselected: plotting one costs a second
+  // round trip to the server, so it stays an explicit choice.
+  const h3Cols = cols.map((c, i) => [c, i]).filter(([, i]) => rows.some(r => looksLikeH3(r[i])));
+  const colOpts = (sel) => ['<option value="-1">(none)</option>'].concat(
+    cols.map((c,i) => `<option value="${i}"${i===sel?' selected':''}>${escapeHtml(c)}</option>`)).join('');
+  const h3Opts = ['<option value="">(none)</option>'].concat(
+    h3Cols.map(([c]) => `<option>${escapeHtml(c)}</option>`)).join('');
+  const colorByOpts = ['(none)',...cols].map(c => `<option>${escapeHtml(c)}</option>`).join('');
+  $('mapControls').innerHTML =
+    `<label>Lat</label><select id="mapLat">${colOpts(latIdx)}</select>`
+    + `<label>Lon</label><select id="mapLon">${colOpts(lonIdx)}</select>`
+    + `<label>Boundary</label><select id="mapGeom">${colOpts(geomIdx)}</select>`
+    + `<label>H3 cell</label><select id="mapH3"${h3Cols.length ? '' : ' disabled'}>${h3Opts}</select>`
+    + `<label>Color by</label><select id="mapColorBy">${colorByOpts}</select>`
+    + `<span class="map-info" id="mapInfo"></span>`
+    + `<button class="ghost" id="mapRender" style="padding:2px 10px;font-size:11px">Plot</button>`;
+  $('mapRender').addEventListener('click', renderMap);
+  $('mapLat').addEventListener('change', renderMap);
+  $('mapLon').addEventListener('change', renderMap);
+  $('mapGeom').addEventListener('change', renderMap);
+  $('mapH3').addEventListener('change', renderMap);
+  $('mapColorBy').addEventListener('change', renderMap);
+}
+
+let mapRenderToken = 0;
+
+async function renderMap() {
+  if (!lastResult || currentVizView !== 'map') return;
+  const cols = lastResult.columns || [];
+  const rows = lastResult.rows || [];
+  const latIdx = parseInt($('mapLat').value, 10);
+  const lonIdx = parseInt($('mapLon').value, 10);
+  const geomIdx = parseInt($('mapGeom').value, 10);
+  const h3Col = $('mapH3') ? $('mapH3').value : '';
+  const colorByCol = $('mapColorBy').value;
+  const colorByIdx = cols.indexOf(colorByCol);
+
+  // Resolve H3 hexagons before touching the map, so drawing stays one pass.
+  const token = ++mapRenderToken;
+  let h3 = null;
+  if (h3Col) {
+    $('mapInfo').textContent = 'resolving H3 cells…';
+    try {
+      h3 = await resolveH3Cells(h3Col);
+    } catch (e) {
+      logError(null, `H3 boundary lookup failed: ${e.message}`, `column: ${h3Col}`);
+      $('mapInfo').textContent = `H3 lookup failed — see error log`;
+      return;
+    }
+    if (token !== mapRenderToken) return;   // a newer render superseded this one
+  }
+
+  if (!leafletMap) {
+    leafletMap = L.map('mapContainer').setView([20, 0], 2);
+    L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}', {
+      attribution: 'Esri, HERE, Garmin, © OpenStreetMap contributors', maxZoom: 16,
+    }).addTo(leafletMap);
+  } else {
+    leafletMap.eachLayer(l => { if (!(l instanceof L.TileLayer)) leafletMap.removeLayer(l); });
+  }
+
+  // Optional numeric color scale
+  let colorFn = null;
+  if (colorByIdx >= 0) {
+    const vals = rows.map(r => r[colorByIdx]).filter(v => typeof v === 'number');
+    if (vals.length) {
+      const min = Math.min(...vals), max = Math.max(...vals);
+      colorFn = v => {
+        if (typeof v !== 'number') return '#9aa4b2';
+        const t = max > min ? (v - min) / (max - min) : 0.5;
+        return `hsl(${Math.round(240 - t * 240)},80%,55%)`;
+      };
+    }
+  }
+
+  // A WKT boundary is many kilobytes; never put it in a popup.
+  const popupFor = r => cols.map((c, ci) =>
+    `<b>${escapeHtml(c)}</b>: ${ci === geomIdx ? '&lt;geometry&gt;' : (r[ci] ?? 'null')}`).join('<br>');
+
+  const bounds = [];
+
+  // Boundaries first, so points draw on top of them.
+  const MAX_SHAPES = 4000;
+  let shapes = 0, shapeRows = 0;
+  if (geomIdx >= 0) {
+    const gstep = rows.length > MAX_SHAPES ? Math.ceil(rows.length / MAX_SHAPES) : 1;
+    for (let i = 0; i < rows.length && shapes < MAX_SHAPES; i += gstep) {
+      const r = rows[i];
+      const polys = parseAreal(r[geomIdx]);
+      if (!polys.length) continue;
+      const color = colorFn ? colorFn(r[colorByIdx]) : '#fbbf24';
+      for (const rings of polys) {
+        L.polygon(rings, {color, weight:1, fillColor:color, fillOpacity:0.12})
+          .bindPopup(popupFor(r), {maxWidth:280, maxHeight:200}).addTo(leafletMap);
+        for (const ring of rings) for (const p of ring) bounds.push(p);
+        shapes++;
+      }
+      shapeRows++;
+    }
+  }
+
+  // H3 hexagons, in their own colour — they came from a DISTINCT of the cell
+  // column, so they map to no particular row and carry no popup.
+  let cells = 0;
+  if (h3) {
+    for (const rings of h3.polys) {
+      L.polygon(rings, {color:'#34d399', weight:1, fillColor:'#34d399', fillOpacity:0.10}).addTo(leafletMap);
+      for (const ring of rings) for (const p of ring) bounds.push(p);
+      cells++;
+    }
+  }
+
+  const MAX_POINTS = 5000;
+  const step = rows.length > MAX_POINTS ? Math.ceil(rows.length / MAX_POINTS) : 1;
+  let plotted = 0;
+  if (latIdx >= 0 && lonIdx >= 0) {
+    for (let i = 0; i < rows.length; i += step) {
+      const r = rows[i];
+      const lat = r[latIdx], lon = r[lonIdx];
+      if (lat == null || lon == null || lat < -90 || lat > 90 || lon < -180 || lon > 180) continue;
+      const color = colorFn ? colorFn(r[colorByIdx]) : '#4f9cf9';
+      L.circleMarker([lat, lon], {radius:5, color, fillColor:color, fillOpacity:0.75, weight:1})
+        .bindPopup(popupFor(r), {maxWidth:280, maxHeight:200}).addTo(leafletMap);
+      bounds.push([lat, lon]);
+      plotted++;
+    }
+  }
+
+  if (bounds.length) leafletMap.fitBounds(L.latLngBounds(bounds), {padding:[20,20]});
+  const parts = [];
+  if (plotted) parts.push(`${plotted} points${step>1?` (sampled 1:${step})`:''}`);
+  if (shapes) parts.push(`${shapes} shapes from ${shapeRows} rows${shapes>=MAX_SHAPES?` (capped at ${MAX_SHAPES})`:''}`);
+  if (cells) parts.push(`${cells} H3 cells${h3.truncated?` (capped at ${H3_MAX_CELLS})`:''}`);
+  $('mapInfo').textContent = parts.join(' · ') || 'nothing to plot — pick a Lat/Lon, Boundary or H3 cell column';
+  setTimeout(() => leafletMap.invalidateSize(), 60);
+}
+
+// ─── Sidebar resize ──────────────────────────────────────────────────────────
+(function() {
+  const sidebar = $('sidebar');
+  const resizer = $('sidebarResizer');
+  const SIDEBAR_WIDTH_KEY = 'flexdb_sidebar_width';
+  const MIN_W = 150, MAX_W = 600;
+
+  const saved = parseInt(localStorage.getItem(SIDEBAR_WIDTH_KEY), 10);
+  if (saved >= MIN_W && saved <= MAX_W) sidebar.style.width = saved + 'px';
+
+  resizer.addEventListener('mousedown', e => {
+    e.preventDefault();
+    resizer.classList.add('dragging');
+    const startX = e.clientX;
+    const startW = sidebar.offsetWidth;
+    const onMove = e => {
+      const w = Math.min(MAX_W, Math.max(MIN_W, startW + e.clientX - startX));
+      sidebar.style.width = w + 'px';
+    };
+    const onUp = () => {
+      resizer.classList.remove('dragging');
+      localStorage.setItem(SIDEBAR_WIDTH_KEY, parseInt(sidebar.style.width, 10));
+      document.removeEventListener('mousemove', onMove);
+      document.removeEventListener('mouseup', onUp);
+    };
+    document.addEventListener('mousemove', onMove);
+    document.addEventListener('mouseup', onUp);
+  });
+})();
+
+// ─── Query-box resize ────────────────────────────────────────────────────────
+// Drag the bar under the editor to trade editor height against result height.
+// The textarea's own native grip is off (`resize: none`) — two ways to resize
+// the same box that disagree about the persisted height is worse than one.
+(function() {
+  const ta = $('sql'), rz = $('editorResizer');
+  const KEY = 'flexdb_editor_height', DEFAULT_H = 120, MIN_H = 56;
+  // Leave room for the tab strip, button bar, status line and some results.
+  const maxH = () => Math.max(MIN_H, window.innerHeight - 260);
+  const apply = h => { ta.style.height = Math.min(maxH(), Math.max(MIN_H, Math.round(h))) + 'px'; };
+
+  const saved = parseInt(localStorage.getItem(KEY), 10);
+  if (saved > 0) apply(saved);
+
+  rz.addEventListener('mousedown', e => {
+    e.preventDefault();
+    rz.classList.add('dragging');
+    document.body.style.userSelect = 'none';
+    const startY = e.clientY, startH = ta.offsetHeight;
+    const onMove = ev => apply(startH + ev.clientY - startY);
+    const onUp = () => {
+      rz.classList.remove('dragging');
+      document.body.style.userSelect = '';
+      localStorage.setItem(KEY, parseInt(ta.style.height, 10));
+      document.removeEventListener('mousemove', onMove);
+      document.removeEventListener('mouseup', onUp);
+    };
+    document.addEventListener('mousemove', onMove);
+    document.addEventListener('mouseup', onUp);
+  });
+
+  rz.addEventListener('dblclick', () => { apply(DEFAULT_H); localStorage.setItem(KEY, DEFAULT_H); });
+  // A window that shrank below the saved height would otherwise hide the results.
+  window.addEventListener('resize', () => apply(ta.offsetHeight));
+})();
+
+$('run').addEventListener('click', runQuery);
+$('csv').addEventListener('click', downloadCsv);
+$('refreshTables').addEventListener('click', loadTables);
+$('sql').addEventListener('keydown', e => {
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); runQuery(); }
+});
+
+// Tab keys use Alt: Ctrl+T / Ctrl+W / Ctrl+1..9 all belong to the browser.
+document.addEventListener('keydown', e => {
+  if (!e.altKey || e.ctrlKey || e.metaKey) return;
+  if (e.key === 'n' || e.key === 'N') { e.preventDefault(); addTab(''); return; }
+  if (e.key === 'w' || e.key === 'W') { e.preventDefault(); if (activeTabId) closeTab(activeTabId); return; }
+  if (/^[1-9]$/.test(e.key)) {
+    const t = tabs[+e.key - 1];
+    if (t) { e.preventDefault(); switchTab(t.id); }
+  }
+});
+
+loadTabs();
+</script>
+</body>
+</html>

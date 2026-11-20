@@ -1,0 +1,23 @@
+config:
+  gcs_base_path: "gs://test-bucket"
+  environment: "test"
+
+templates:
+  - name: test_template
+    path: "views/test_template.sql"
+    description: "Test template for expansion"
+    variables:
+      table_name: "{{resource_type}}"
+
+resource_types:
+  - satellite
+  - gateway
+
+datasets: []
+
+views: []
+
+view_templates:
+  - pattern: "{{resource_type}}"
+    template: test_template
+    for_each: resource_types

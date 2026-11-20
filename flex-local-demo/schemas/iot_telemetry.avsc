@@ -1,0 +1,44 @@
+{
+  "type": "record",
+  "name": "Telemetry",
+  "namespace": "com.flex.demo.iot",
+  "doc": "Hurricane sensor swarm telemetry, v3. One record per sensor per report: where the sensor is (its position is the only geometry), what it is doing, what it measures in and around the storm, its own health, a per-sensor sample counter, and a nested array of housekeeping readings.",
+  "fields": [
+    { "name": "sensor_id",              "type": "string", "doc": "Sensor identity (LAG partition key)." },
+    { "name": "launch_site",            "type": "string", "doc": "Port the sensor was launched from." },
+    { "name": "sensor_model",           "type": "string", "doc": "Altitude band the sensor flies in: low-level | mid-level | upper-level." },
+    { "name": "firmware",               "type": "string", "doc": "Sensor firmware version." },
+    { "name": "lat",                    "type": "double", "doc": "Sensor latitude, degrees." },
+    { "name": "lng",                    "type": "double", "doc": "Sensor longitude, degrees." },
+    { "name": "alt_ft",                 "type": "double", "doc": "Sensor altitude above mean sea level, feet (the GeoFlex altitude unit). 0 on the ground at the launch site." },
+    { "name": "heading_deg",            "type": "double", "doc": "Sensor heading, degrees clockwise from north." },
+    { "name": "mission_state",          "type": "string", "doc": "standby (on the ground at the launch site) | deploying (flying to its station in the storm) | tracking (on station, circling with the storm). A string, not an Avro enum, so downstream row_filter predicates compare plain strings." },
+    { "name": "storm_category",         "type": "long",   "doc": "Saffir-Simpson category of the storm at report time (1-5)." },
+    { "name": "storm_band",             "type": "string", "doc": "Where in the storm the sensor is, by distance from the eye relative to the radius of maximum wind (RMW): eye (< 0.5 RMW) | eyewall (0.5-1.5) | rainband (1.5-5) | outer (5-12) | outside (beyond the storm's circulation: parked or en route)." },
+    { "name": "range_to_eye_km",        "type": "double", "doc": "Distance from the storm's eye, kilometres." },
+    { "name": "bearing_from_eye_deg",   "type": "double", "doc": "Bearing of the sensor as seen from the eye, degrees clockwise from north." },
+    { "name": "sea_level_pressure_hpa", "type": "double", "doc": "Pressure reduced to sea level, hPa. A GAUGE: lowest in the eye." },
+    { "name": "wind_speed_ms",          "type": "double", "doc": "Wind speed, m/s. A GAUGE: strongest in the eyewall." },
+    { "name": "wind_dir_deg",           "type": "double", "doc": "Direction the wind blows from, degrees (counter-clockwise circulation)." },
+    { "name": "air_temp_c",             "type": "double", "doc": "Air temperature, degrees C (warm core near the eye, aloft)." },
+    { "name": "rel_humidity_pct",       "type": "double", "doc": "Relative humidity, percent." },
+    { "name": "rain_rate_mmh",          "type": "double", "doc": "Rain rate, mm/h. Heaviest in the eyewall." },
+    { "name": "battery_pct",            "type": "double", "doc": "Battery charge, percent. A GAUGE of sensor health." },
+    { "name": "samples_total",          "type": "long",   "doc": "Samples taken since the sensor last booted. A cumulative COUNTER that resets to 0 on reboot. Not directly aggregatable: flexstream's stateful LAG stage derives a per-record delta." },
+    { "name": "event_ts",               "type": "long",   "doc": "Event time as epoch SECONDS. flexstream watermark and window timestamp (window_assign reads a bare Int64 column as epoch seconds)." },
+    { "name": "sensors",                "doc": "Housekeeping readings; nested, dropped by the L1 flatten.",
+      "type": { "type": "array",
+        "items": {
+          "type": "record",
+          "name": "Sensor",
+          "fields": [
+            { "name": "name",  "type": "string" },
+            { "name": "value", "type": "double" },
+            { "name": "unit",  "type": "string" },
+            { "name": "status","type": { "type": "enum", "name": "SensorStatus", "symbols": ["OK", "WARN", "FAULT"] } }
+          ]
+        }
+      }
+    }
+  ]
+}

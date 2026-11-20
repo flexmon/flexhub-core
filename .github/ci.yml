@@ -1,0 +1,95 @@
+# This file is installed as .github/workflows/ci.yml in the published tree.
+# It is NOT active in the repository it lives in — see make-public-tree.sh next
+# to it. Keeping it out of workflows/ is what stops it running internally,
+# where the real workflow already covers this ground on self-hosted runners.
+#
+# Written for github.com hosted runners: no self-hosted labels, no container
+# indirection, no credentials of any kind. It builds and tests only; it
+# publishes nothing.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keeps link time and disk use down on a hosted runner. Tests do not need
+  # debug symbols to report a failure.
+  RUSTFLAGS: -C debuginfo=0
+
+jobs:
+  # Formatting only. It needs no system dependencies and no build, so it gives
+  # a contributor an answer in under a minute instead of waiting on the full
+  # test job.
+  #
+  # Clippy is deliberately absent. The tree has never been linted, so
+  # `-D warnings` would fail on day one and teach everyone to ignore CI. Add it
+  # once the workspace is warning-clean, not before.
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup component add rustfmt
+      - run: cargo fmt --all -- --check
+
+  test:
+    name: Test workspace
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
+
+      # cmake/sasl: the Kafka client. protobuf: flexlog. python3-dev: the PyO3
+      # bindings. Together these cover every crate in the workspace.
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake pkg-config libssl-dev libsasl2-dev \
+                                     protobuf-compiler python3-dev
+
+      # flexlog links ONNX Runtime for log classification. The upstream CDN is
+      # unreliable, so pull the release tarball from GitHub and register it with
+      # ldconfig so the linker finds it on the standard search path.
+      #
+      # Keep ORT_VERSION in step with the `ort` crate version in Cargo.toml — a
+      # mismatch surfaces as a link error, not a helpful message.
+      - name: Install ONNX Runtime
+        env:
+          ORT_VERSION: 1.28.0
+        run: |
+          set -euo pipefail
+          TMP=$(mktemp -d)
+          curl -fsSL "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-x64-${ORT_VERSION}.tgz" -o "$TMP/ort.tgz"
+          tar -xzf "$TMP/ort.tgz" -C "$TMP"
+          sudo mkdir -p /usr/local/lib/ort
+          sudo cp "$TMP/onnxruntime-linux-x64-${ORT_VERSION}/lib/"libonnxruntime* /usr/local/lib/ort/
+          if [ ! -e /usr/local/lib/ort/libonnxruntime.so ]; then
+            VERSIONED=$(ls /usr/local/lib/ort/libonnxruntime.so.* | head -1 | xargs basename)
+            sudo ln -s "$VERSIONED" /usr/local/lib/ort/libonnxruntime.so
+          fi
+          echo /usr/local/lib/ort | sudo tee /etc/ld.so.conf.d/ort.conf >/dev/null
+          sudo ldconfig
+          rm -rf "$TMP"
+          echo "ORT_LIB_LOCATION=/usr/local/lib/ort"  >> "$GITHUB_ENV"
+          echo "ORT_PREFER_DYNAMIC_LINK=1"            >> "$GITHUB_ENV"
+
+      # Integration tests are excluded by default: they need live servers and
+      # cloud resources that no public runner has. Run them with
+      # `--features integration-tests` in an environment that provides those.
+      - name: Run tests
+        run: cargo test --workspace

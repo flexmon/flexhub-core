@@ -1,0 +1,4 @@
+{
+  "_note": "Template for suppression rule definitions. Run gen_suppression --defs <this-file> [--base existing.json] > suppressions.json, then upload suppressions.json to the GCS path configured in the flexlog-agent deployment. Deployment-specific rules (cluster names, IPs, project-specific log sources) belong in the overlay repo's suppression-defs.json, not here.",
+  "rules": []
+}

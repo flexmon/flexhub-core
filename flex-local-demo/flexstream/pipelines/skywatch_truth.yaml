@@ -1,0 +1,83 @@
+# flex-local-demo — Skywatch L1 pipeline: skywatch_truth (SIMULATION; SKYWATCH-PLAN.md §8).
+#
+# The simulator's ground truth (skywatch.truth.threats) as a GFB streaming dataset:
+# the truth overlay on the globe, and what scoring compares the tracks with.
+#
+#   avro_decode(skywatch.truth.threats) -> expression (alt_ft, state) -> window_assign (1 s, per threat)
+#     -> window_flush -> GFB
+name: skywatch_truth
+version: 1
+
+auth:
+  username_env: KAFKA_SVC_USER
+  password_secret: KAFKA_SVC_PASSWORD
+  password_env: KAFKA_SVC_PASSWORD
+
+source:
+  type: kafka
+  env: DEV
+  topic_id: skywatch.truth.threats
+  topic_name: skywatch.truth.threats
+  format: avro
+  consumer_group: skywatch_truth-cg
+  startup_mode: latest-offset
+  event_watermark: event_ts
+
+stages:
+  - type: expression
+    columns:
+      - { column: alt_ft, expr: "alt_m * 3.28084" }
+  - type: window_assign
+    window:
+      type: tumbling
+      size: 1s
+      timestamp_field: event_ts
+      watermark_tolerance: 1s   # a slot's rows arrive together
+      group_by: [threat_id]
+    aggregations:
+      - { column: lat,         function: last, output: lat }
+      - { column: lon,         function: last, output: lon }
+      - { column: alt_ft,      function: last, output: alt_ft }
+      - { column: sim_ts,      function: last, output: sim_ts }
+      - { column: wave,        function: last, output: wave }
+      - { column: class,       function: last, output: class }
+      - { column: direction,   function: last, output: direction }
+      - { column: target,      function: last, output: target }
+      - { column: speed_kmh,   function: last, output: speed_kmh }
+      - { column: heading_deg, function: last, output: heading_deg }
+      - { column: phase,       function: last, output: phase }
+      - { column: event_ts,    function: last, output: event_ts }
+  - type: window_flush
+
+output:
+  format: gfb
+  gcs_bucket: /data/flexout/skywatch_truth/
+  compress: gzip
+  shard_format: shd4
+  merge_partitions: true
+  shard_period: 10s
+  epoch_interval: 1s
+  flush_mode: on_close
+  allowed_lateness: 1s
+  entity_key: threat_id
+  geometry:
+    type: point
+    has_altitude: true
+    geom_is_temporal: true
+    position_columns: { lon: lon, lat: lat, alt: alt_ft }
+  manifest:
+    live_ttl: "6h"
+    merged_interval: "1h"
+    merged_ttl: "24h"
+  static_columns:
+    - { name: threat_id, type: enum32 }
+  temporal_columns:
+    - { name: class,       type: enum32 }
+    - { name: direction,   type: enum32 }
+    - { name: target,      type: enum32 }
+    - { name: phase,       type: enum32 }
+    - { name: wave,        type: int32 }
+    - { name: sim_ts,      type: float64 }
+    - { name: speed_kmh,   type: float64 }
+    - { name: heading_deg, type: float64 }
+    - { name: event_ts,    type: int64 }
