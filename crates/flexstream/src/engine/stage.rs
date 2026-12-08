@@ -849,6 +849,10 @@ pub enum StageConfig {
         /// Flag columns (1:1 with pivot_columns) indicating which metric a row carries.
         /// Required for "complete" mode where metric values can legitimately be 0.
         /// In the EAV pivot pattern, these are the `is_*` flag columns (Float64 1.0/0.0).
+        /// In "window" mode (optional): when set, a row whose flag is non-zero updates that
+        /// pivot column's state even when the value is 0 (NULL values are still skipped).
+        /// Unset → legacy window behaviour: only non-zero values update state, so a real 0
+        /// (e.g. an idle counter delta) is treated as absent and the previous value is carried.
         #[serde(default)]
         pivot_flags: Vec<String>,
         /// Flag columns that trigger passthrough emission (no carry-forward)
@@ -862,11 +866,22 @@ pub enum StageConfig {
         /// (e.g., state on [carrierd_id, smacd_id] but dedup on [carrierd_id, smacd_id, an_id]).
         #[serde(default)]
         dedup_key_columns: Option<Vec<String>>,
-        /// Seconds to wait for companion metrics before emitting (default 0 = immediate).
-        /// Matches Flink IntervalJoin ±N semantics: buffers the emit trigger until all
-        /// pivot columns have timestamps within ±emit_window of the trigger's record_ts.
+        /// "Current" tolerance for companion metrics, in `dedup_ts_column` units
+        /// (default 0 = emit immediately). NOT a wait time: buffers the emit trigger until
+        /// all pivot columns have timestamps within ±emit_window of the trigger's record_ts
+        /// (Flink IntervalJoin ±N). If it exceeds the reading interval, the previous
+        /// reading counts as current and stale values are emitted. See `pending_timeout_ms`.
         #[serde(default)]
         emit_window: Option<i64>,
+        /// Optional asymmetric window (window mode, requires emit_window > 0), in
+        /// `dedup_ts_column` units: a companion counts as current when
+        /// `trigger_ts - emit_window_before <= companion_ts <= trigger_ts + emit_window_after`
+        /// (Flink IntervalJoin `between(-before, +after)`). Each side defaults to emit_window,
+        /// so leaving both unset keeps the symmetric ±emit_window behaviour.
+        #[serde(default)]
+        emit_window_before: Option<i64>,
+        #[serde(default)]
+        emit_window_after: Option<i64>,
         /// Column containing a non-null timestamp (ms epoch) for companion (non-trigger) rows.
         /// Used instead of dedup_ts_column for tracking when pivot state was last updated.
         /// Required when dedup_ts_column is null for companion rows (e.g., decoder record_ts).
@@ -877,6 +892,16 @@ pub enum StageConfig {
         /// to the trigger row's companion_ts are zeroed out on emit (Flink tumble semantics).
         #[serde(default)]
         pivot_max_age: Option<i64>,
+        /// Max time in milliseconds a buffered trigger waits for companions (only when
+        /// emit_window > 0) before it is emitted with carried-forward values. Measured on
+        /// the batch epoch, normalised to ms for both second- and ms-epoch sources.
+        /// Unset → legacy 50 epoch units (50 s on second epochs, only 50 ms on Kafka).
+        #[serde(default)]
+        pending_timeout_ms: Option<i64>,
+        /// Max buffered triggers per key; the oldest is force-emitted when exceeded.
+        /// Unset → unbounded.
+        #[serde(default)]
+        max_pending_per_key: Option<usize>,
         /// State TTL in seconds (default 60)
         #[serde(default = "default_pivot_state_ttl")]
         state_ttl: i64,
@@ -1074,8 +1099,9 @@ pub enum StageConfig {
         state_ttl: i64,
     },
 
-    /// Temporal JOIN — aligns each main-batch row to the latest reference record
-    /// within max_lag_secs. Backed by TemporalLookupTable (history per key).
+    /// Temporal JOIN — aligns each main-batch row to the reference record nearest its
+    /// timestamp (or the latest at-or-before it, per `match_mode`) within
+    /// max_lag_secs. Backed by TemporalLookupTable (history per key).
     TemporalJoin {
         joins: Vec<TemporalJoinConfig>,
     },
@@ -1113,6 +1139,12 @@ pub enum StageConfig {
         state_table: Option<String>,
         key: Vec<String>,
         updates: Vec<crate::config::pipeline::DirectStateUpdateSpec>,
+        /// Forward batches no `updates` entry matched (default: drop them, as
+        /// matched batches always are). Needed when the stage shares a chain
+        /// with a stream that must keep flowing, e.g. a union of an event
+        /// source that updates state and a primary source that is enriched.
+        #[serde(default)]
+        pass_through_unmatched: bool,
     },
 
     /// State Enrich — enriches records with in-memory state fields.

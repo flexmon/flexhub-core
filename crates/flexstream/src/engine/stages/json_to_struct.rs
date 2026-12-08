@@ -3,8 +3,8 @@
 //! Arrow columns without row multiplication (1 input row → 1 output row).
 //!
 //! Designed for pipelines that materialize hierarchical JSON payloads into
-//! BigQuery `STRUCT` and `REPEATED RECORD` columns (such as the 16 Viasat
-//! Mobility SLA `sla_*` tables).
+//! BigQuery `STRUCT` and `REPEATED RECORD` columns (for example, a family of
+//! SLA reporting tables with nested per-interval records).
 //!
 //! ### Performance (FlexStream Rule 3)
 //! - All JSON paths (`$.a.b.c`) and Arrow `DataType` / `Field` trees are pre-compiled

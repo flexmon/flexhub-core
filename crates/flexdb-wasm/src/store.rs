@@ -14,7 +14,7 @@ use std::sync::{Arc, RwLock};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 
-use crate::arrow_table::ArrowSet;
+use crate::arrow_table::{decode_ipc, ArrowSet};
 use crate::flex_table::Dataset;
 
 /// Decoded data on wasm32 (3.25 GiB). The rest of the 4 GiB address space is query
@@ -93,18 +93,25 @@ impl FlexStore {
     }
 
     /// Store `set` as Arrow dataset `name`, replacing an existing one (whose data is
-    /// freed). Evicts to make room; refuses if the budget can't hold it. A name used
-    /// by a flex dataset is refused: that data may be shared with other consumers.
+    /// freed). Evicts to make room; refuses if the budget can't hold it, leaving any
+    /// existing set and the cache untouched. A name used by a flex dataset is
+    /// refused: that data may be shared with other consumers.
     pub fn open_arrow(&mut self, name: &str, set: ArrowSet, retain: bool) -> Result<Arc<RwLock<ArrowSet>>> {
         if self.datasets.contains_key(name) {
             return Err(anyhow!("{name} is a flex dataset; an Arrow dataset can't replace it"));
         }
-        if let Some(old) = self.arrow.remove(name) {
-            old.write().unwrap().drop_data();
-        }
+        // Take the old set out so its bytes count as free room, but keep its data
+        // until the new one is accepted: a refused replace puts it back intact.
+        let old = self.arrow.remove(name);
         let bytes = set.bytes();
         if !self.make_room(bytes) {
+            if let Some(old) = old {
+                self.arrow.insert(name.to_string(), old);
+            }
             return Err(anyhow!("FlexStore budget exhausted: cannot hold {} MB for {name}", bytes >> 20));
+        }
+        if let Some(old) = old {
+            old.write().unwrap().drop_data();
         }
         let set = Arc::new(RwLock::new(set));
         {
@@ -121,18 +128,25 @@ impl FlexStore {
         self.arrow.get(name).cloned().ok_or_else(|| anyhow!("no Arrow dataset {name}"))
     }
 
-    /// Append an IPC payload to Arrow dataset `name`, making room first. Returns rows added.
+    /// Append an IPC payload to Arrow dataset `name`, making room first. Returns rows
+    /// added. A payload that fails to decode, has other columns or can't fit evicts
+    /// nothing. The payload is already in memory, so decoding it before making room
+    /// costs nothing extra (a file-format payload is decoded with a copy).
     pub fn append_arrow(&mut self, name: &str, bytes: Vec<u8>) -> Result<usize> {
         let set = self.get_arrow(name)?;
-        let protect = set.read().unwrap().retain;
-        // Protect the set itself from the eviction that makes room for it.
+        // Validate before making room, so a bad payload can't evict anything.
+        let (schema, chunk) = decode_ipc(bytes)?;
+        set.read().unwrap().check_columns(&schema)?;
+        // Protect the set itself from the eviction that makes room for it. Undo with a
+        // decrement, not by restoring a saved count: that undoes only this hold and
+        // can't overwrite one taken or released while the lock was free.
         set.write().unwrap().retain += 1;
-        let fits = self.make_room(bytes.len());
-        set.write().unwrap().retain = protect;
+        let fits = self.make_room(chunk.bytes);
+        set.write().unwrap().retain -= 1;
         if !fits {
-            return Err(anyhow!("FlexStore budget exhausted: cannot append {} MB to {name}", bytes.len() >> 20));
+            return Err(anyhow!("FlexStore budget exhausted: cannot append {} MB to {name}", chunk.bytes >> 20));
         }
-        let rows = set.write().unwrap().append_ipc(bytes)?;
+        let rows = set.write().unwrap().push(chunk);
         set.read().unwrap().last_used.store(self.tick(), Ordering::Relaxed);
         self.note_usage();
         Ok(rows)
@@ -206,11 +220,18 @@ impl FlexStore {
     }
 
     /// Make room for `incoming` more bytes by evicting unretained shards. Returns
-    /// whether they now fit the budget. Call before allocating: running out of wasm
-    /// memory aborts the module, so the store must refuse rather than overcommit.
+    /// whether they now fit the budget; evicts nothing if it can't make enough room.
+    /// Call before allocating: running out of wasm memory aborts the module, so the
+    /// store must refuse rather than overcommit.
     pub fn make_room(&mut self, incoming: usize) -> bool {
-        self.evict_until(self.budget.saturating_sub(incoming).saturating_sub(self.pending), None);
-        self.fits(incoming)
+        // Check feasibility first: evicting and then refusing would discard cached
+        // data for nothing. Same checked sums as `fits` (usize is 32 bits on wasm32).
+        let floor = self.total_bytes().saturating_sub(self.reclaimable());
+        let ok = floor.checked_add(self.pending).and_then(|t| t.checked_add(incoming)).is_some_and(|t| t <= self.budget);
+        if ok {
+            self.evict_until(self.budget.saturating_sub(incoming).saturating_sub(self.pending), None);
+        }
+        ok && self.fits(incoming)
     }
 
     /// Whether `incoming` more bytes fit the budget without evicting anything.
@@ -246,21 +267,7 @@ impl FlexStore {
         if total <= limit {
             return evicted;
         }
-        // (last used, dataset, shard key — None for a whole Arrow dataset, bytes)
-        let mut candidates: Vec<(u64, String, Option<u64>, usize)> = Vec::new();
-        for (name, ds) in &self.datasets {
-            for (&key, shard) in &ds.read().unwrap().shards {
-                if shard.retain == 0 && protect != Some((name.as_str(), key)) {
-                    candidates.push((shard.last_used.load(Ordering::Relaxed), name.clone(), Some(key), shard.bytes()));
-                }
-            }
-        }
-        for (name, set) in &self.arrow {
-            let set = set.read().unwrap();
-            if set.retain == 0 {
-                candidates.push((set.last_used.load(Ordering::Relaxed), name.clone(), None, set.bytes()));
-            }
-        }
+        let mut candidates = self.candidates(protect);
         candidates.sort_by_key(|c| c.0);
         for (_, name, key, bytes) in candidates {
             if total <= limit {
@@ -281,6 +288,30 @@ impl FlexStore {
             evicted.push(Evicted { dataset: name, first_epoch: key, bytes });
         }
         evicted
+    }
+
+    /// Bytes that eviction could free: every unretained shard and Arrow dataset.
+    fn reclaimable(&self) -> usize {
+        self.candidates(None).iter().map(|c| c.3).sum()
+    }
+
+    /// Evictable units as (last used, dataset, shard key — None for a whole Arrow dataset, bytes).
+    fn candidates(&self, protect: Option<(&str, u64)>) -> Vec<(u64, String, Option<u64>, usize)> {
+        let mut candidates = Vec::new();
+        for (name, ds) in &self.datasets {
+            for (&key, shard) in &ds.read().unwrap().shards {
+                if shard.retain == 0 && protect != Some((name.as_str(), key)) {
+                    candidates.push((shard.last_used.load(Ordering::Relaxed), name.clone(), Some(key), shard.bytes()));
+                }
+            }
+        }
+        for (name, set) in &self.arrow {
+            let set = set.read().unwrap();
+            if set.retain == 0 {
+                candidates.push((set.last_used.load(Ordering::Relaxed), name.clone(), None, set.bytes()));
+            }
+        }
+        candidates
     }
 
     fn note_usage(&mut self) {

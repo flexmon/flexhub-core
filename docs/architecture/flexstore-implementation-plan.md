@@ -142,7 +142,7 @@ All exact-result queries return identical answers in both engines.
 
 | Task | Detail | Status |
 |---|---|---|
-| Store core | Dataset catalog, per-epoch column chunks, leases, budget + LRU eviction, `stats()`, events | Done, except events. Chunks are per shard (`firstEpoch` key). Leases are `retainShard`/`releaseShard`. `makeRoom(bytes)` evicts before an ingest and refuses rather than overcommit, because exhausting wasm memory aborts the module. `fits(bytes)` checks without evicting. |
+| Store core | Dataset catalog, per-epoch column chunks, leases, budget + LRU eviction, `stats()`, events | Done, except events. Chunks are per shard (`firstEpoch` key). Leases are `retainShard`/`releaseShard`. `makeRoom(bytes)` evicts before an ingest and refuses rather than overcommit (a refusal evicts nothing), because exhausting wasm memory aborts the module. `fits(bytes)` checks without evicting. |
 | Decode into place | Inflate directly into aligned Arrow buffers, removing today's bytes→typed-`Vec` copy. Halves peak load memory. | Done for `addShard(bytes)`. The Globe Trotter path still decodes in JS and copies the result in with `addColumn`; moving it to `addShard` is Phase 2. |
 | Load API | `openDataset(manifest)`, `loadEpochs(dataset, from, to)`. JS fetches and passes bytes; the store decodes. | `openDataset(name, manifest, base)`, `addShard`, `addColumn`, `isResident`. JS fetches. Store-side `loadEpochs` waits on open question 2. |
 | View API | `view(dataset, column, epoch)` for every numeric type and dictionary indices; `dictionary(dataset, column)`; `generation` | Done (`view`, `viewRange`, `dictionary`, `generation`, `reserve`) |

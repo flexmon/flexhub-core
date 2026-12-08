@@ -19,6 +19,7 @@ fn minimal_meta(event_time_watermark: Option<i64>) -> CheckpointMeta {
         tier: "boundary".into(),
         kafka_offsets: vec![(0, 1000), (1, 2000)],
         kafka_topic_offsets: vec![],
+        kafka_topic_watermarks: vec![],
         lag_state_path: None,
         gfb_cache_path: None,
         window_state_path: None,
@@ -27,6 +28,8 @@ fn minimal_meta(event_time_watermark: Option<i64>) -> CheckpointMeta {
         shutdown_trigger: None,
         event_time_watermark,
         emitted_state_path: None,
+        shared_state_path: None,
+        window_extras_path: None,
     }
 }
 
@@ -166,6 +169,7 @@ fn make_recovered_state(event_time_watermark: Option<i64>) -> RecoveredState {
         gfb_cache: std::collections::HashMap::new(),
         kafka_offsets: vec![(0, 1000), (1, 2000)],
         kafka_topic_offsets: vec![],
+        kafka_topic_watermarks: vec![],
         windows_restored: false,
         tier: "boundary".into(),
         shutdown_cause: None,
@@ -174,6 +178,8 @@ fn make_recovered_state(event_time_watermark: Option<i64>) -> RecoveredState {
         event_time_watermark,
         window_state_path: None,
         emitted_state_path: None,
+        shared_state_path: None,
+        window_extras_path: None,
     }
 }
 

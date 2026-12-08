@@ -190,6 +190,7 @@ pub fn build_temporal_join_tables(
                 max_history_secs = join.max_history_secs,
                 ttl_secs = join.ttl_secs,
                 max_lag_secs = join.max_lag_secs,
+                right_ts_field = %join.right_ts_field,
                 "Temporal join: TemporalLookupTable created"
             );
             tables.insert(alias, lt);
@@ -249,7 +250,7 @@ pub async fn spawn_stream_join_ingestion(
         // Registry client (returned from resolve) also feeds the ingestion task's
         // per-message schema_id decoding (caches schemas by Confluent schema_id).
         let (rx, avro_schema, arrow_schema, schema_registry_client) =
-            connect_secondary_consumer(extra_source, auth, &alias, "stream_join", None).await?;
+            connect_secondary_consumer(extra_source, auth, &alias, "stream_join", None, &metrics).await?;
 
         spawn_ingestion_task(
             alias,
@@ -313,7 +314,8 @@ pub async fn spawn_temporal_join_ingestion(
         // Replay history on startup so the per-key table isn't empty after a restart.
         let replay_secs = Some(tcfg.max_history_secs.max(0) as u64);
         let (rx, avro_schema, arrow_schema, schema_registry_client) =
-            connect_secondary_consumer(extra_source, auth, &alias, "temporal_join", replay_secs).await?;
+            connect_secondary_consumer(extra_source, auth, &alias, "temporal_join", replay_secs, &metrics).await?;
+        right_ts_column_index(&alias, &tcfg.right_ts_field, &arrow_schema)?;
 
         spawn_temporal_ingestion_task(
             alias,
@@ -347,6 +349,7 @@ async fn connect_secondary_consumer(
     alias: &str,
     metric_prefix: &str,
     replay_seconds: Option<u64>,
+    metrics: &FlexStreamMetrics,
 ) -> Result<(
     tokio::sync::mpsc::Receiver<KafkaBatch>,
     apache_avro::Schema,
@@ -409,6 +412,9 @@ async fn connect_secondary_consumer(
         }
         None => consumer,
     };
+    let consumer = consumer.with_health(
+        metrics.source_health.register(format!("join:{alias}"), extra_source.topic_name.clone()),
+    );
 
     let (tx, rx) = tokio::sync::mpsc::channel::<KafkaBatch>(64);
     let consumer_arc = Arc::new(consumer);
@@ -760,7 +766,14 @@ fn spawn_temporal_ingestion_task(
                         }
                     };
 
-                    ingested += ingest_batch_temporal(&decoded, &tcfg, &tlt);
+                    match ingest_batch_temporal(&decoded, &tcfg, &tlt) {
+                        Ok(n) => ingested += n,
+                        Err(e) => {
+                            warn!(error = %e, alias = %alias, "Temporal-join batch skipped");
+                            metrics.warnings_total.with_label_values(&["temporal_join_right_ts"]).inc();
+                            continue;
+                        }
+                    }
 
                     if ingested % 10000 == 0 && ingested > 0 {
                         debug!(alias = %alias, ingested, keys = tlt.key_count(), entries = tlt.total_entries(), "Temporal-join lookup progress");
@@ -777,23 +790,60 @@ fn spawn_temporal_ingestion_task(
     });
 }
 
-/// Extract right-join key + `record_ts` + select columns from one decoded batch and
-/// upsert into the temporal lookup table. Returns rows ingested.
+/// Index of the temporal join's `right_ts_field` in a secondary-source schema.
+/// Errors when the column is absent or not Int64, naming the join and listing the
+/// schema's columns. Checked once against the startup schema before ingestion
+/// starts, and again per decoded batch.
+fn right_ts_column_index(
+    alias: &str,
+    right_ts_field: &str,
+    schema: &arrow::datatypes::Schema,
+) -> Result<usize> {
+    let available = || {
+        schema
+            .fields()
+            .iter()
+            .map(|f| format!("{} ({})", f.name(), f.data_type()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let idx = schema.index_of(right_ts_field).map_err(|_| {
+        anyhow::anyhow!(
+            "temporal_join '{}': right_ts_field '{}' not found in the secondary source schema (available columns: {})",
+            alias, right_ts_field, available()
+        )
+    })?;
+    let dt = schema.field(idx).data_type();
+    if dt != &arrow::datatypes::DataType::Int64 {
+        anyhow::bail!(
+            "temporal_join '{}': right_ts_field '{}' must be Int64, got {} (available columns: {})",
+            alias, right_ts_field, dt, available()
+        );
+    }
+    Ok(idx)
+}
+
+/// Extract right-join key + `right_ts_field` + select columns from one decoded batch
+/// and upsert into the temporal lookup table. Returns rows ingested.
 ///
-/// `record_ts` is normalized to seconds (÷1000 when > 10B) to match the same
+/// The timestamp is normalized to seconds (÷1000 when > 10B) to match the same
 /// heuristic in [`TemporalLookupTable::enrich`], which normalizes the main-row
 /// `target_ts` — both sides MUST be stored in the same time scale or every probe
 /// falls outside `max_lag_secs`.
+///
+/// Errors, ingesting nothing, if the batch has no Int64 `right_ts_field` column.
+/// Rows with a null timestamp are skipped like rows with a null key.
 fn ingest_batch_temporal(
     decoded: &arrow::record_batch::RecordBatch,
     tcfg: &TemporalJoinConfig,
     tlt: &TemporalLookupTable,
-) -> u64 {
-    let Some(on) = tcfg.on.first() else { return 0 };
+) -> Result<u64> {
+    let Some(on) = tcfg.on.first() else { return Ok(0) };
 
     let schema = decoded.schema();
+    let alias = tcfg.alias.as_deref().unwrap_or(&tcfg.source);
+    let ts_idx = right_ts_column_index(alias, &tcfg.right_ts_field, &schema)?;
     let key_idx = schema.index_of(&on.right).ok();
-    let ts_idx = schema.index_of("record_ts").ok();
     let select_indices: Vec<Option<usize>> = tcfg
         .select
         .iter()
@@ -814,7 +864,11 @@ fn ingest_batch_temporal(
         .and_then(|a| a.as_any().downcast_ref::<StringArray>());
     let effective_key_col = key_col.or(key_str_ref);
 
-    let ts_col = ts_idx.and_then(|idx| decoded.column(idx).as_any().downcast_ref::<Int64Array>());
+    let ts_col = decoded
+        .column(ts_idx)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("right_ts_column_index only accepts Int64 columns");
 
     // Pre-cast Dictionary select columns to Utf8 once.
     let casted_select: Vec<Option<Arc<dyn Array>>> = select_indices
@@ -868,10 +922,10 @@ fn ingest_batch_temporal(
         .collect();
     tlt.set_column_types(inferred_types);
 
-    // Normalize record_ts to the same scale enrich() uses for the main-row target_ts.
-    let ts_divisor: i64 = ts_col
-        .and_then(|a| (0..a.len()).find(|&i| !a.is_null(i)).map(|i| a.value(i)))
-        .map(|v| if v > 10_000_000_000 { 1000 } else { 1 })
+    // Normalize the timestamp to the same scale enrich() uses for the main-row target_ts.
+    let ts_divisor: i64 = (0..ts_col.len())
+        .find(|&i| !ts_col.is_null(i))
+        .map(|i| if ts_col.value(i) > 10_000_000_000 { 1000 } else { 1 })
         .unwrap_or(1);
 
     let mut ingested = 0_u64;
@@ -882,10 +936,10 @@ fn ingest_batch_temporal(
         };
         let Some(key_val) = key else { continue };
 
-        let ts = match ts_col {
-            Some(a) if !a.is_null(row) => a.value(row) / ts_divisor,
-            _ => 0,
-        };
+        if ts_col.is_null(row) {
+            continue;
+        }
+        let ts = ts_col.value(row) / ts_divisor;
 
         let values: Vec<LookupValue> = resolved_select_cols
             .iter()
@@ -902,7 +956,7 @@ fn ingest_batch_temporal(
         ingested += 1;
     }
 
-    ingested
+    Ok(ingested)
 }
 
 /// Sanitize an alias for use in a Prometheus metric name (alphanumerics + `_`).
@@ -1060,5 +1114,112 @@ output:
         let stages = cfg.resolve_stages();
         let tables = build_stream_join_tables(&stages, &cfg.output);
         assert!(tables.is_empty());
+    }
+
+    fn temporal_cfg(extra: &str) -> TemporalJoinConfig {
+        serde_yaml::from_str(&format!(
+            "alias: mmcms\nsource: mmcms\non: [{{ left: mt_mac, right: macaddr }}]\n\
+             select: [carrier_id]\nleft_ts_field: win_end\n{extra}"
+        ))
+        .expect("valid temporal join config")
+    }
+
+    /// Secondary batch: macaddr | <ts_name>: <ts_type> | carrier_id.
+    fn temporal_batch(ts_name: &str, ts: arrow::array::ArrayRef) -> arrow::record_batch::RecordBatch {
+        use arrow::datatypes::{DataType, Field, Schema};
+        let n = ts.len();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("macaddr", DataType::Utf8, true),
+            Field::new(ts_name, ts.data_type().clone(), true),
+            Field::new("carrier_id", DataType::Utf8, true),
+        ]));
+        let macs: Vec<String> = (0..n).map(|i| format!("mac{i}")).collect();
+        let carriers: Vec<String> = (0..n).map(|i| format!("c{i}")).collect();
+        arrow::record_batch::RecordBatch::try_new(
+            schema,
+            vec![Arc::new(StringArray::from(macs)), ts, Arc::new(StringArray::from(carriers))],
+        )
+        .unwrap()
+    }
+
+    fn temporal_table() -> TemporalLookupTable {
+        TemporalLookupTable::new(
+            vec!["carrier_id".into()],
+            vec![arrow::datatypes::DataType::Utf8],
+            900,
+            3600,
+        )
+    }
+
+    /// Entries are stored under `right_ts_field`, not a hard-coded `record_ts`: an
+    /// exact-time probe (lag 0) hits only at the configured column's value.
+    #[test]
+    fn ingest_batch_temporal_uses_right_ts_field() {
+        let tcfg = temporal_cfg("right_ts_field: nav_ts\n");
+        let tlt = temporal_table();
+        let ts = Arc::new(Int64Array::from(vec![1_700_000_100_i64, 1_700_000_200]));
+        assert_eq!(ingest_batch_temporal(&temporal_batch("nav_ts", ts), &tcfg, &tlt).unwrap(), 2);
+        assert_eq!(tlt.probe_at("mac0", 1_700_000_100, 0).unwrap().record_ts, 1_700_000_100);
+        assert_eq!(tlt.probe_at("mac1", 1_700_000_200, 0).unwrap().record_ts, 1_700_000_200);
+    }
+
+    #[test]
+    fn ingest_batch_temporal_defaults_to_record_ts() {
+        let tcfg = temporal_cfg("");
+        let tlt = temporal_table();
+        let ts = Arc::new(Int64Array::from(vec![1_700_000_100_i64]));
+        assert_eq!(ingest_batch_temporal(&temporal_batch("record_ts", ts), &tcfg, &tlt).unwrap(), 1);
+        assert_eq!(tlt.probe_at("mac0", 1_700_000_100, 0).unwrap().record_ts, 1_700_000_100);
+    }
+
+    #[test]
+    fn ingest_batch_temporal_normalises_ms_to_seconds() {
+        let tcfg = temporal_cfg("right_ts_field: nav_ts\n");
+        let tlt = temporal_table();
+        let ts = Arc::new(Int64Array::from(vec![1_700_000_100_123_i64]));
+        ingest_batch_temporal(&temporal_batch("nav_ts", ts), &tcfg, &tlt).unwrap();
+        assert_eq!(tlt.probe_at("mac0", 1_700_000_100, 0).unwrap().record_ts, 1_700_000_100);
+    }
+
+    /// A batch without a usable timestamp column is rejected whole instead of storing
+    /// every row at ts=0; rows with a null timestamp are skipped.
+    #[test]
+    fn ingest_batch_temporal_rejects_missing_ts_and_skips_null_rows() {
+        let tcfg = temporal_cfg("right_ts_field: nav_ts\n");
+        let tlt = temporal_table();
+        let ts = Arc::new(Int64Array::from(vec![1_700_000_100_i64]));
+        let err = ingest_batch_temporal(&temporal_batch("record_ts", ts), &tcfg, &tlt).unwrap_err();
+        assert!(err.to_string().contains("right_ts_field 'nav_ts' not found"), "{err}");
+        assert_eq!(tlt.key_count(), 0);
+
+        let ts = Arc::new(Int64Array::from(vec![None, Some(1_700_000_100_i64)]));
+        assert_eq!(ingest_batch_temporal(&temporal_batch("nav_ts", ts), &tcfg, &tlt).unwrap(), 1);
+        assert!(tlt.probe_at("mac0", 0, i64::MAX).is_none());
+        assert!(tlt.probe_at("mac1", 1_700_000_100, 0).is_some());
+    }
+
+    /// The startup check against the secondary source's schema names the join, the
+    /// column and what the schema does have.
+    #[test]
+    fn right_ts_column_index_reports_missing_and_non_int64() {
+        let ts = Arc::new(Int64Array::from(vec![1_i64]));
+        let schema = temporal_batch("record_ts", ts).schema();
+        assert_eq!(right_ts_column_index("mmcms", "record_ts", &schema).unwrap(), 1);
+
+        let err = right_ts_column_index("mmcms", "nav_ts", &schema).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "temporal_join 'mmcms': right_ts_field 'nav_ts' not found in the secondary source schema \
+             (available columns: macaddr (Utf8), record_ts (Int64), carrier_id (Utf8))"
+        );
+
+        let ts = Arc::new(StringArray::from(vec!["2026-11-02T00:00:00Z"]));
+        let schema = temporal_batch("nav_ts", ts).schema();
+        let err = right_ts_column_index("mmcms", "nav_ts", &schema).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "temporal_join 'mmcms': right_ts_field 'nav_ts' must be Int64, got Utf8 \
+             (available columns: macaddr (Utf8), nav_ts (Utf8), carrier_id (Utf8))"
+        );
     }
 }

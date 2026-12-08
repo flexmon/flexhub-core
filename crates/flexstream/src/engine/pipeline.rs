@@ -175,13 +175,46 @@ pub async fn run(config: PipelineConfig, auth: ResolvedAuth) -> Result<()> {
         source_modes.extend(config.union_sources.iter()
             .map(|u| (u.topic_id.as_str(), u.startup_mode == StartupMode::LatestOffset)));
     }
+    // Latest-offset sources with their own max_replay_seconds, for the
+    // per-source staleness check (CPENG-1372).
+    let mut latest_sources: Vec<(&str, u64)> = Vec::new();
+    if config.source.startup_mode == StartupMode::LatestOffset {
+        latest_sources.push((config.source.topic_id.as_str(), config.source.max_replay_seconds));
+    }
+    if union_active {
+        latest_sources.extend(config.union_sources.iter()
+            .filter(|u| u.startup_mode == StartupMode::LatestOffset)
+            .map(|u| (u.topic_id.as_str(), u.max_replay_seconds)));
+    }
     // Per-topic seek lists. A topic left out of this map falls back to its
     // startup_mode (seek to End for latest-offset).
     let recovered_kafka_offsets: HashMap<String, Vec<(i32, i64)>> = match recovered_state.as_ref() {
         Some(r) if !r.kafka_offsets.is_empty() || !r.kafka_topic_offsets.is_empty() => {
             let topics: Vec<&str> = source_modes.iter().map(|(t, _)| *t).collect();
             let mut by_topic = recovery::offsets_by_topic(&r.kafka_topic_offsets, &r.kafka_offsets, &topics);
-            if source_modes.iter().any(|(_, latest)| *latest) {
+            if !latest_sources.is_empty() && !r.kafka_topic_watermarks.is_empty() {
+                // Per-source staleness: only the stale partitions seek to End;
+                // fresh sources replay from their checkpoint offsets.
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as i64;
+                let dropped = recovery::drop_stale_partitions(
+                    &mut by_topic, &r.kafka_topic_watermarks, &latest_sources, now_secs);
+                if dropped.is_empty() {
+                    info!(topics = by_topic.len(), "latest-offset — all sources fresh, replaying from checkpoint offsets");
+                } else {
+                    for (topic, partition, lag) in &dropped {
+                        warn!(topic = %topic, partition, event_time_lag = lag,
+                            "latest-offset — source checkpoint too stale, seeking this partition to End");
+                    }
+                    metrics.checkpoint_recovery_total.with_label_values(&["stale_seek_end_source"])
+                        .inc_by(dropped.len() as u64);
+                    info!(topics = by_topic.len(), stale_partitions = dropped.len(),
+                        "latest-offset — fresh sources replaying from checkpoint offsets");
+                }
+            } else if source_modes.iter().any(|(_, latest)| *latest) {
+                // Checkpoint written before per-source watermarks: job-wide decision.
                 let event_time_lag: u64 = match r.event_time_watermark {
                     // NOTE the watermark is stored in whatever unit the source produced:
                     // seconds for L1 pipelines, milliseconds for L2 (kafka_source.rs sets
@@ -379,8 +412,26 @@ pub async fn run(config: PipelineConfig, auth: ResolvedAuth) -> Result<()> {
     }
     // ===== END 08/03/2026 temporal join feed =====
 
-    let BuiltExecutor { executor: stage_chain, window_build_info, .. } = build_executor(&resolved_stages, &config, &deps)
+    let BuiltExecutor { executor: stage_chain, window_build_info, shared_slot_state, shared_direct_state } =
+        build_executor(&resolved_stages, &config, &deps)
         .context("Failed to build StageChainExecutor")?;
+
+    // Shared slot/direct state (slot_window_state_update / direct_state_update /
+    // state_enrich): save it with every checkpoint and load it back on restart, so
+    // state-enriched fields don't go NULL until each key reports again (CPENG-1261).
+    // Jobs without those stages have empty maps, so no file is written or read.
+    if let Some(ref mut writer) = checkpoint_writer {
+        writer.attach_shared_state(Arc::clone(&shared_slot_state), Arc::clone(&shared_direct_state));
+    }
+    if let (Some(ref recovered), Some(ref gcs)) = (&recovered_state, &ckpt_gcs_arc) {
+        if let Some(ref path) = recovered.shared_state_path {
+            if let Err(e) = recovery::restore_shared_state(
+                gcs, path, &shared_slot_state, &shared_direct_state, config.shared_state_ttl_secs,
+            ).await {
+                warn!(error = %e, "Shared state restore failed — state-enriched fields stay NULL until keys report again");
+            }
+        }
+    }
 
     // Restore window state from checkpoint after build_executor has created the SharedWindowStore.
     // Only Tier 2 (SIGTERM) checkpoints include window state; Tier 1 (boundary) does not.
@@ -394,6 +445,13 @@ pub async fn run(config: PipelineConfig, auth: ResolvedAuth) -> Result<()> {
                     info!(groups, "Window state restored from checkpoint");
                 }
                 Err(e) => warn!(error = %e, "Window state restore failed — starting fresh"),
+            }
+        }
+        // Text Last/First (e.g. source_type), Mid and COUNT DISTINCT state the
+        // window MFB can't hold (CPENG-1281). Must follow the window restore.
+        if let Some(ref extras_path) = recovered.window_extras_path {
+            if let Err(e) = recovery::restore_window_extras(gcs, extras_path, &wbi.store).await {
+                warn!(error = %e, "Window extras restore failed — rows from restored windows will have NULL text columns and reset Mid / COUNT DISTINCT");
             }
         }
         // Deliberately gated on key_watermark: only per-key closing emits
@@ -623,6 +681,14 @@ pub async fn run(config: PipelineConfig, auth: ResolvedAuth) -> Result<()> {
         (legacy, by_topic)
     };
     let shared_watermarks: Arc<DashMap<i32, i64>> = Arc::new(DashMap::new());
+    // Event-time watermark per (topic, partition) for the per-source restart
+    // staleness check (CPENG-1372). `shared_watermarks` above is keyed by
+    // partition only, so in union jobs every source overwrites partition 0;
+    // it is kept as is because `evict_state` reads it.
+    let source_watermarks: Arc<DashMap<(Arc<str>, i32), i64>> = Arc::new(DashMap::new());
+    let snapshot_watermarks = |wms: &DashMap<(Arc<str>, i32), i64>| -> Vec<crate::state::checkpoint::TopicOffset> {
+        wms.iter().map(|e| (e.key().0.to_string(), e.key().1, *e.value())).collect()
+    };
 
     // 6. Signal Handling — inline in executor loop so SIGTERM can set sigterm_received
     // before the checkpoint write. SIGINT is handled identically (no checkpoint distinction needed).
@@ -673,6 +739,7 @@ pub async fn run(config: PipelineConfig, auth: ResolvedAuth) -> Result<()> {
                         .unwrap_or_default()
                         .as_secs() as i64;
                     let (kafka_offsets, kafka_topic_offsets) = snapshot_offsets(&shared_offsets);
+                    ckpt_writer.set_topic_watermarks(snapshot_watermarks(&source_watermarks));
                     let min_watermark: Option<i64> = shared_watermarks.iter()
                         .map(|e| *e.value())
                         .min();
@@ -705,6 +772,19 @@ pub async fn run(config: PipelineConfig, auth: ResolvedAuth) -> Result<()> {
                 // and evicting against 0 would be evicting against the epoch.
                 if let Some(min_watermark) = shared_watermarks.iter().map(|e| *e.value()).min() {
                     stage_chain.evict_state(min_watermark);
+                    // shared_state_ttl_secs was documented but never applied, so the
+                    // shared maps only grew; 0 keeps that (no eviction).
+                    if config.shared_state_ttl_secs > 0 {
+                        let cutoff = recovery::normalize_watermark_to_secs(min_watermark)
+                            - config.shared_state_ttl_secs as i64;
+                        let (slot_evicted, direct_evicted) = crate::state::shared_state::evict_shared_state(
+                            &shared_slot_state, &shared_direct_state, cutoff,
+                        );
+                        if slot_evicted + direct_evicted > 0 {
+                            info!(slot_evicted, direct_evicted, slot_keys = shared_slot_state.len(),
+                                direct_keys = shared_direct_state.len(), "Shared state TTL eviction");
+                        }
+                    }
                 }
                 // State-table TTLs are wall clock (row write time), so they run
                 // even before the first batch.
@@ -714,17 +794,19 @@ pub async fn run(config: PipelineConfig, auth: ResolvedAuth) -> Result<()> {
                 match res {
                     Ok(Some(batch)) => {
                         let partition = batch.partition;
+                        let source_index = batch.source_index;
                         let num_rows = batch.batch.batch.num_rows();
 
                         // Track per-partition offset and event-time watermark for checkpoints
                         shared_offsets.insert((batch.topic.clone(), partition), batch.offset);
                         shared_watermarks.insert(partition, batch.batch.epoch);
+                        source_watermarks.insert((batch.topic.clone(), partition), batch.batch.epoch);
 
                         let mut guard = crate::metrics::batch_guard::BatchMetricsGuard::new(metrics.clone(), partition);
                         guard.set_event_time(batch.batch.epoch);
 
                         metrics.records_consumed
-                            .with_label_values(&[&partition.to_string()])
+                            .with_label_values(&[&partition.to_string(), &source_index.to_string()])
                             .inc_by(num_rows as u64);
 
                         let ctx = StageContext {
@@ -781,6 +863,7 @@ pub async fn run(config: PipelineConfig, auth: ResolvedAuth) -> Result<()> {
             .unwrap_or_default()
             .as_secs() as i64;
         let (kafka_offsets, kafka_topic_offsets) = snapshot_offsets(&shared_offsets);
+        ckpt_writer.set_topic_watermarks(snapshot_watermarks(&source_watermarks));
         let min_watermark: Option<i64> = shared_watermarks.iter()
             .map(|e| *e.value())
             .min();

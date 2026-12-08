@@ -34,6 +34,7 @@ resolver = "2"
 version = "1.0.0"
 edition = "2021"
 authors  = ["Flex Ecosystem Contributors"]
+license  = "Apache-2.0"
 
 [workspace.dependencies]
 # ── Async ──

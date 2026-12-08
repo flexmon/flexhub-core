@@ -788,9 +788,27 @@ fn build_executor_with_shared_state(
             }
 
             // ─── Stateful Pivot: carry-forward metric combining ───
-            StageConfig::StatefulPivot { key, emit_mode, emit_on, pivot_columns, pivot_flags, passthrough_flags, dedup_ts_column, dedup_key_columns, emit_window, companion_ts_column, pivot_max_age, state_ttl } => {
+            StageConfig::StatefulPivot { key, emit_mode, emit_on, pivot_columns, pivot_flags, passthrough_flags, dedup_ts_column, dedup_key_columns, emit_window, emit_window_before, emit_window_after, companion_ts_column, pivot_max_age, pending_timeout_ms, max_pending_per_key, state_ttl } => {
                 let is_complete = emit_mode == "complete";
                 let ew = emit_window.unwrap_or(0);
+                // Window-mode-only validation for the opt-in options; complete mode and
+                // configs that don't set them are not checked (no behaviour change).
+                if !is_complete {
+                    if !pivot_flags.is_empty() && pivot_flags.len() != pivot_columns.len() {
+                        anyhow::bail!(
+                            "stateful_pivot: pivot_flags ({}) must be 1:1 with pivot_columns ({})",
+                            pivot_flags.len(), pivot_columns.len()
+                        );
+                    }
+                    if emit_window_before.is_some() || emit_window_after.is_some() {
+                        if ew <= 0 {
+                            anyhow::bail!("stateful_pivot: emit_window_before/emit_window_after require emit_window > 0");
+                        }
+                        if emit_window_before.map_or(false, |v| v < 0) || emit_window_after.map_or(false, |v| v < 0) {
+                            anyhow::bail!("stateful_pivot: emit_window_before/emit_window_after must be >= 0");
+                        }
+                    }
+                }
                 let state = Arc::new(dashmap::DashMap::new());
                 info!(
                     index = i,
@@ -801,8 +819,13 @@ fn build_executor_with_shared_state(
                     passthrough_flags = ?passthrough_flags,
                     dedup_ts_column = ?dedup_ts_column,
                     emit_window = ew,
+                    emit_window_before = ?emit_window_before,
+                    emit_window_after = ?emit_window_after,
+                    pivot_flags = ?pivot_flags,
                     companion_ts_column = ?companion_ts_column,
                     pivot_max_age = ?pivot_max_age,
+                    pending_timeout_ms = ?pending_timeout_ms,
+                    max_pending_per_key = ?max_pending_per_key,
                     state_ttl,
                     "Stage factory: StatefulPivotStage (mode={})", emit_mode
                 );
@@ -819,10 +842,14 @@ fn build_executor_with_shared_state(
                     dedup_key_columns: dedup_key_columns.clone(),
                     dedup_set: Arc::new(dashmap::DashSet::new()),
                     emit_window: ew,
+                    emit_window_before: *emit_window_before,
+                    emit_window_after: *emit_window_after,
                     pending_emits: Arc::new(dashmap::DashMap::new()),
                     complete_state: Arc::new(dashmap::DashMap::new()),
                     companion_ts_column: companion_ts_column.clone(),
                     pivot_max_age: *pivot_max_age,
+                    pending_timeout_ms: *pending_timeout_ms,
+                    max_pending_per_key: *max_pending_per_key,
                 })
             }
 
@@ -1271,6 +1298,14 @@ fn build_executor_with_shared_state(
                 let mut join_ops = Vec::new();
                 for join_cfg in joins {
                     let alias = join_cfg.alias.clone().unwrap_or_else(|| join_cfg.source.clone());
+                    if join_cfg.prefer_match.is_some()
+                        && join_cfg.match_mode != crate::config::pipeline::TemporalMatchMode::Nearest
+                    {
+                        anyhow::bail!(
+                            "temporal_join '{}': prefer_match requires match_mode: nearest",
+                            alias
+                        );
+                    }
                     let lt = deps.temporal_lookup_tables.get(&alias)
                         .cloned()
                         .context(format!("Temporal lookup table not found for alias '{}'", alias))?;
@@ -1297,6 +1332,7 @@ fn build_executor_with_shared_state(
                         join_key = %join_key,
                         target_ts = %join_cfg.left_ts_field,
                         max_lag_secs = join_cfg.max_lag_secs,
+                        match_mode = ?join_cfg.match_mode,
                         prefer_match = ?join_cfg.prefer_match.as_ref().map(|p| (&p.left, &p.right)),
                         "Stage factory: TemporalJoinStage"
                     );
@@ -1306,6 +1342,7 @@ fn build_executor_with_shared_state(
                         join_key_column: join_key,
                         target_ts_column: join_cfg.left_ts_field.clone(),
                         max_lag_secs: join_cfg.max_lag_secs,
+                        match_mode: join_cfg.match_mode,
                         prefer_match,
                     });
                 }
@@ -1386,7 +1423,7 @@ fn build_executor_with_shared_state(
                 })
             }
 
-            StageConfig::DirectStateUpdate { target_table, state_table, key, updates } => {
+            StageConfig::DirectStateUpdate { target_table, state_table, key, updates, pass_through_unmatched } => {
                 use crate::engine::stages::direct_state_update::{DirectStateUpdateStage, DirectUpdate, StateFieldUpdate};
 
                 info!(
@@ -1400,7 +1437,7 @@ fn build_executor_with_shared_state(
                     let state_fields: Vec<StateFieldUpdate> = spec.state_fields.iter().map(|field| {
                         StateFieldUpdate { field: field.field.clone(), output: field.output.clone() }
                     }).collect();
-                    DirectUpdate { source_tag: spec.source_tag.clone(), state_fields }
+                    DirectUpdate { source_tag: spec.source_tag.clone(), source_index: spec.source_index, state_fields }
                 }).collect();
 
                 let table = match state_table {
@@ -1437,6 +1474,7 @@ fn build_executor_with_shared_state(
                     updates: update_specs,
                     state: Arc::clone(&shared_direct_state),
                     table,
+                    pass_through_unmatched: *pass_through_unmatched,
                 })
             }
 
@@ -1948,6 +1986,30 @@ output: {{ format: none }}
         assert!(e.contains("storage: arrow"), "{}", e);
         let e = build_err("  - { type: direct_state_update, state_table: graph, key: [site_id], updates: [{ source_tag: x, state_fields: [{ field: f, output: region }] }] }");
         assert!(e.contains("storage: arrow"), "{}", e);
+    }
+
+    #[test]
+    fn temporal_join_prefer_match_requires_nearest() {
+        let build = |match_mode: &str| {
+            let (cfg, mut deps) = state_table_pipeline(&format!(
+                "  - {{ type: temporal_join, joins: [{{ alias: ndr, source: ndr, on: [{{ left: mac, right: macaddr }}], \
+                 select: [carrier_id], left_ts_field: win_end, match_mode: {match_mode}, \
+                 prefer_match: {{ left: bsid, right: carrier_id }} }}] }}"
+            ));
+            deps.temporal_lookup_tables.insert(
+                "ndr".into(),
+                Arc::new(crate::engine::temporal_join::TemporalLookupTable::new(
+                    vec!["carrier_id".into()],
+                    vec![DataType::Utf8],
+                    900,
+                    3600,
+                )),
+            );
+            build_executor(&cfg.resolve_stages(), &cfg, &deps).map(|_| ())
+        };
+        build("nearest").unwrap();
+        let e = format!("{:#}", build("at_or_before").unwrap_err());
+        assert!(e.contains("temporal_join 'ndr': prefer_match requires match_mode: nearest"), "{}", e);
     }
 
     /// Load real pipeline config for tests (factory ignores it, but we need a valid parse).

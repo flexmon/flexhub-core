@@ -33,7 +33,7 @@ pub struct SlotAggregation {
     pub filter: Option<SlotFilter>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SlotState {
     pub values: std::collections::HashMap<String, f64>,
     /// Event-time of the most recent write to this entry, in epoch seconds.

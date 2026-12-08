@@ -70,8 +70,9 @@ pub struct PipelineConfig {
     /// TTL (seconds) for entries in `shared_slot_state` and `shared_direct_state`
     /// (the maps backing `slot_window_state_update`, `direct_state_update`, and
     /// `state_enrich`). When > 0, entries whose `last_seen_secs` is older than
-    /// `flushed_epoch - shared_state_ttl_secs` are evicted after every shard flush.
-    /// Default 0 = disabled = monotonic growth (current behavior).
+    /// `event-time watermark - shared_state_ttl_secs` are evicted every 60 s, and
+    /// entries already that old are skipped when the maps are restored from a
+    /// checkpoint. Default 0 = disabled = the maps only grow.
     #[serde(default)]
     pub shared_state_ttl_secs: u64,
     /// Snapshot tables loaded into stage state at startup, before the first
@@ -275,6 +276,12 @@ pub struct SourceConfig {
     /// LAG state (deltas would be incorrect with a gap). Default: 300 (5 minutes).
     #[serde(default = "default_max_replay_seconds")]
     pub max_replay_seconds: u64,
+    /// Start this many seconds back instead of at the tail, via `offsets_for_times`.
+    /// Overrides `startup_mode`; a checkpoint offset (primary source) still wins.
+    /// Use it on an event source that keeps a state table current, so the events
+    /// between a `state_bootstrap` snapshot and consumer start are replayed.
+    #[serde(default)]
+    pub startup_replay_seconds: Option<u64>,
     /// Native Kafka property passthrough and TLS override. See [`crate::config::kafka`].
     #[serde(default, deserialize_with = "crate::config::kafka::optional_block")]
     pub kafka: crate::config::kafka::KafkaOverrides,
@@ -2024,7 +2031,14 @@ pub struct SlotAggregationSpec {
 /// Direct state update specification.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DirectStateUpdateSpec {
+    /// Label for this mapping. It is also the `state_bootstrap` role. For stream
+    /// batches it is matched against the legacy tag of `__source_index__`
+    /// (2 = `rldec_ut`, 3 = `mcast`) unless `source_index` is set.
     pub source_tag: String,
+    /// Match batches whose `__source_index__` equals this (0 = primary source,
+    /// N = `union_sources[N-1]`) instead of going through the legacy tag.
+    #[serde(default)]
+    pub source_index: Option<i64>,
     pub state_fields: Vec<StateFieldMapping>,
 }
 
@@ -2064,7 +2078,8 @@ pub struct DistributeColumnSpec {
     pub output: String,
 }
 
-/// Temporal JOIN config — aligns each main-batch row to the latest reference record.
+/// Temporal JOIN config — aligns each main-batch row to a reference record near its
+/// timestamp, chosen by `match_mode`, within `max_lag_secs`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct TemporalJoinConfig {
     #[serde(default)]
@@ -2073,6 +2088,14 @@ pub struct TemporalJoinConfig {
     pub on: Vec<JoinKeyPair>,
     pub select: Vec<String>,
     pub left_ts_field: String,
+    /// Int64 timestamp column on the secondary (reference) source that each history
+    /// entry is stored under. Seconds or milliseconds; values above 10B are read as
+    /// milliseconds, the same rule as `left_ts_field`.
+    #[serde(default = "default_temporal_right_ts_field")]
+    pub right_ts_field: String,
+    /// Which history entry a row matches. See [`TemporalMatchMode`].
+    #[serde(default)]
+    pub match_mode: TemporalMatchMode,
     #[serde(default = "default_temporal_max_lag_secs")]
     pub max_lag_secs: i64,
     #[serde(default = "default_temporal_max_history_secs")]
@@ -2084,11 +2107,25 @@ pub struct TemporalJoinConfig {
     /// and the entries just before and just after target_ts are both in range, the
     /// one whose `right` value equals the row's `left` value wins even if it is
     /// farther away. If both or neither match, the nearest wins. `right` must be
-    /// one of the `select` columns.
+    /// one of the `select` columns. Only valid with `match_mode: nearest`.
     #[serde(default)]
     pub prefer_match: Option<JoinKeyPair>,
 }
 
+/// How a temporal join picks the history entry for a row's target timestamp.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TemporalMatchMode {
+    /// The entry with the smallest absolute gap to target_ts, on either side of it.
+    /// Ties go to the earlier entry.
+    #[default]
+    Nearest,
+    /// The latest entry with record_ts <= target_ts. An entry after target_ts is
+    /// never used, however close.
+    AtOrBefore,
+}
+
+fn default_temporal_right_ts_field() -> String { "record_ts".to_string() }
 fn default_temporal_max_lag_secs() -> i64 { 300 }
 fn default_temporal_max_history_secs() -> i64 { 900 }
 fn default_temporal_ttl_secs() -> u64 { 3600 }

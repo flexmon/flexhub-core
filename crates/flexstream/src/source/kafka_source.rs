@@ -75,6 +75,16 @@ use flexstream_kafka_client::{
 
 /// Build a [`KafkaTarget`] for a source, carrying the resolved credentials so a
 /// token-minting [`flexstream_kafka_client::KafkaAuthProvider`] can authenticate.
+/// A liveness restart only replays without a gap when the stuck threshold is
+/// below `max_replay_seconds`; otherwise the restart seeks to End (CPENG-1372).
+fn warn_if_threshold_above_replay(topic: &str, max_replay_seconds: u64) {
+    let threshold = crate::source::source_health::stuck_threshold_secs();
+    if crate::source::source_health::liveness_enabled() && threshold >= max_replay_seconds as i64 {
+        warn!(topic, stuck_threshold_secs = threshold, max_replay_seconds,
+            "STUCK_THRESHOLD_SECS >= max_replay_seconds: a liveness restart will seek to End and leave a gap");
+    }
+}
+
 pub(crate) fn source_target(src: &SourceConfig, auth: &crate::config::pipeline::ResolvedAuth) -> KafkaTarget {
     KafkaTarget {
         role: Some(KafkaRole::Source),
@@ -306,6 +316,14 @@ impl KafkaSource {
             partition_count.clone(),
             metrics.partition_count.clone(),
         )?;
+        let consumer = match config.source.startup_replay_seconds {
+            Some(secs) => consumer.with_replay_seconds(secs),
+            None => consumer,
+        };
+        let consumer = consumer.with_health(
+            metrics.source_health.register("0", config.source.topic_name.clone()),
+        );
+        warn_if_threshold_above_replay(&config.source.topic_name, config.source.max_replay_seconds);
 
         let (tx, rx) = mpsc::channel(512);
         // Clone before primary spawn so union consumers can share the same channel.
@@ -343,6 +361,14 @@ impl KafkaSource {
                     partition_count.clone(),
                     metrics.partition_count.clone(),
                 )?;
+                let u_consumer = match union_src.startup_replay_seconds {
+                    Some(secs) => u_consumer.with_replay_seconds(secs),
+                    None => u_consumer,
+                };
+                let u_consumer = u_consumer.with_health(
+                    metrics.source_health.register(source_index.to_string(), union_src.topic_name.clone()),
+                );
+                warn_if_threshold_above_replay(&union_src.topic_name, union_src.max_replay_seconds);
                 let u_tx = union_tx.clone();
                 let u_topic = union_src.topic_name.clone();
                 let u_offsets = checkpoint_offsets.get(union_src.topic_id.as_str()).cloned();
@@ -503,6 +529,7 @@ impl Source for KafkaSource {
                 offset: batch.high_watermark_offset,
                 topic: self.source_topics.get(src_idx).cloned()
                     .unwrap_or_else(|| self.source_topics[0].clone()),
+                source_index: src_idx,
             }))
         } else {
             Ok(None)

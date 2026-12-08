@@ -471,8 +471,14 @@ struct SparkResult {
 /// Resolve xMatters credentials via the registered secret resolver.
 /// Returns (url, api_key, secret) — all empty strings if unconfigured or on error.
 async fn resolve_xmatters_secret(config: &crate::config::RcaConfig) -> (String, String, String) {
+    resolve_xmatters_secret_env(config.xmatters_secret_env.as_deref()).await
+}
+
+/// Same as `resolve_xmatters_secret`, keyed directly by the env var name so the DQ
+/// trigger (DataQualityConfig.xmatters_secret_env) can reuse it.
+async fn resolve_xmatters_secret_env(env_var: Option<&str>) -> (String, String, String) {
     let empty = || (String::new(), String::new(), String::new());
-    let Some(env_var) = &config.xmatters_secret_env else { return empty() };
+    let Some(env_var) = env_var else { return empty() };
     let raw = std::env::var(env_var).unwrap_or_default();
     if !raw.starts_with("projects/") { return empty() }
     match flexstream_kafka_client::secret_resolver().get_secret(&raw).await {
@@ -743,6 +749,19 @@ pub async fn run_rca_mode(config: crate::config::RcaConfig, masking_config: crat
     } else {
         std::collections::HashMap::new()
     };
+    let dq_xmatters: Option<super::data_quality::DqXMatters> = match config.data_quality.as_ref() {
+        Some(dq_cfg) if dq_cfg.xmatters_secret_env.is_some() => {
+            let (url, api_key, secret) = resolve_xmatters_secret_env(dq_cfg.xmatters_secret_env.as_deref()).await;
+            if url.is_empty() {
+                warn!("DQ: xmatters_secret_env set but no xMatters URL resolved — DQ xMatters paging disabled");
+                None
+            } else {
+                info!("DQ: xMatters paging enabled for opted-in pipelines (CRITICAL only)");
+                Some(super::data_quality::DqXMatters { url, api_key, secret, zone_id: epoch_ctx.zone_id.to_string() })
+            }
+        }
+        _ => None,
+    };
 
     loop {
         // Wait or shut down
@@ -819,7 +838,7 @@ pub async fn run_rca_mode(config: crate::config::RcaConfig, masking_config: crat
         if let (Some(dq_cfg), Some(interval), Some(kube)) = (config.data_quality.as_ref(), dq_check_interval, kube_client.as_ref()) {
             if last_dq_check.elapsed() >= interval {
                 let _zone = epoch_ctx.zone_id.as_ref().as_str().to_string();
-                super::data_quality::check_all(dq_cfg, &dq_slack_channels, kube, &mut dq_cooldown, &mut dq_firing_since, &mut dq_dashboard_cache).await;
+                super::data_quality::check_all(dq_cfg, &dq_slack_channels, dq_xmatters.as_ref(), kube, &mut dq_cooldown, &mut dq_firing_since, &mut dq_dashboard_cache).await;
                 last_dq_check = std::time::Instant::now();
             }
         }

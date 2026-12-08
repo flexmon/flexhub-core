@@ -1,7 +1,8 @@
 [package]
 name = "flexdb-wasm"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
+license = "Apache-2.0"
 publish = false
 description = "FlexDB's DataFusion SQL engine compiled to WebAssembly for in-browser queries over flex data"
 

@@ -3,7 +3,7 @@
 //!
 //! ```yaml
 //! state_bootstrap:
-//!   source: flexdb
+//!   source: flexdb                  # or bigquery: `project` + `schema` (the dataset), no `url`
 //!   url: "http://flexdb:8090"
 //!   schema: my_schema
 //!   loads:
@@ -49,13 +49,25 @@ use crate::state::table::{StateTable, StateTableRegistry};
 pub enum BootstrapSource {
     /// FlexDB `POST /query` returning an Arrow IPC stream.
     Flexdb,
+    /// BigQuery `jobs.query` (REST, ADC auth). `schema` is the dataset; tables
+    /// are read as `` `project.dataset.table` ``.
+    Bigquery,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct StateBootstrapConfig {
     pub source: BootstrapSource,
+    /// FlexDB base URL. Required for `flexdb`, unused for `bigquery`.
+    #[serde(default)]
     pub url: String,
+    /// BigQuery project that runs the query and owns the tables. Required for `bigquery`.
+    #[serde(default)]
+    pub project: String,
+    /// BigQuery location for the query job (optional).
+    #[serde(default)]
+    pub location: Option<String>,
     /// Qualifier prepended to every table (`<schema>.<table>`). Empty = bare names.
+    /// For `bigquery` it is the dataset and is required.
     #[serde(default)]
     pub schema: String,
     pub loads: Vec<BootstrapLoad>,
@@ -108,8 +120,22 @@ impl BootstrapLoad {
 
 impl StateBootstrapConfig {
     pub fn validate(&self) -> Result<()> {
-        if self.url.trim().is_empty() {
-            bail!("state_bootstrap: `url` must not be empty");
+        match self.source {
+            BootstrapSource::Flexdb if self.url.trim().is_empty() => {
+                bail!("state_bootstrap: `url` must not be empty")
+            }
+            BootstrapSource::Bigquery => {
+                if self.project.trim().is_empty() {
+                    bail!("state_bootstrap: `project` is required for source: bigquery");
+                }
+                if self.schema.is_empty() {
+                    bail!("state_bootstrap: `schema` (the dataset) is required for source: bigquery");
+                }
+                if !self.project.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '.')) {
+                    bail!("state_bootstrap: invalid project '{}'", self.project);
+                }
+            }
+            _ => {}
         }
         if self.loads.is_empty() {
             bail!("state_bootstrap: `loads` must list at least one load");
@@ -142,10 +168,10 @@ impl StateBootstrapConfig {
     }
 
     pub fn query_for(&self, table: &str, load: &BootstrapLoad) -> String {
-        let qualified = if self.schema.is_empty() {
-            table.to_string()
-        } else {
-            format!("{}.{}", self.schema, table)
+        let qualified = match self.source {
+            BootstrapSource::Bigquery => format!("`{}.{}.{}`", self.project, self.schema, table),
+            BootstrapSource::Flexdb if self.schema.is_empty() => table.to_string(),
+            BootstrapSource::Flexdb => format!("{}.{}", self.schema, table),
         };
         match &load.filter {
             Some(f) => format!("SELECT * FROM {} WHERE {}", qualified, f.replace("{table}", table)),
@@ -189,7 +215,7 @@ pub async fn run_state_bootstrap(
         targets.push(Target::Stage(stage));
     }
 
-    let client = FlexDbQueryClient::new(&config.url, Duration::from_secs(config.timeout_secs))?;
+    let client = SnapshotClient::new(config)?;
     let mut outcomes = Vec::new();
     for (load, target) in config.loads.iter().zip(targets) {
         let describe = load.describe();
@@ -228,7 +254,7 @@ pub async fn run_state_bootstrap(
 
     let failed = outcomes.iter().filter(|o| o.error.is_some()).count();
     if failed == outcomes.len() {
-        warn!(url = %config.url, tables = failed, "state_bootstrap: every table failed — stages start empty and build state from the stream");
+        warn!(source = ?config.source, tables = failed, "state_bootstrap: every table failed — stages start empty and build state from the stream");
     } else {
         info!(
             tables = outcomes.len(),
@@ -238,6 +264,38 @@ pub async fn run_state_bootstrap(
         );
     }
     Ok(outcomes)
+}
+
+/// Fetches one snapshot table as an Arrow batch from the configured source.
+enum SnapshotClient {
+    FlexDb(FlexDbQueryClient),
+    BigQuery { project: String, location: Option<String>, timeout: Duration },
+}
+
+impl SnapshotClient {
+    fn new(config: &StateBootstrapConfig) -> Result<Self> {
+        let timeout = Duration::from_secs(config.timeout_secs);
+        Ok(match config.source {
+            BootstrapSource::Flexdb => Self::FlexDb(FlexDbQueryClient::new(&config.url, timeout)?),
+            BootstrapSource::Bigquery => Self::BigQuery {
+                project: config.project.clone(),
+                location: config.location.clone(),
+                timeout,
+            },
+        })
+    }
+
+    async fn query(&self, sql: &str) -> Result<RecordBatch> {
+        match self {
+            Self::FlexDb(c) => c.query(sql).await,
+            Self::BigQuery { project, location, timeout } => {
+                tokio::time::timeout(*timeout, crate::engine::dimension::bq_query_batch(project, sql, location.as_deref()))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("BigQuery snapshot query timed out after {:?}", timeout))?
+                    .map_err(|e| anyhow::anyhow!(e))
+            }
+        }
+    }
 }
 
 struct FlexDbQueryClient {
@@ -488,7 +546,44 @@ loads:
         cfg.url = " ".into();
         assert!(cfg.validate().is_err());
 
-        assert!(serde_yaml::from_str::<StateBootstrapConfig>("source: bigquery\nurl: x\nloads: []").is_err());
+        assert!(serde_yaml::from_str::<StateBootstrapConfig>("source: oracle\nurl: x\nloads: []").is_err());
+    }
+
+    fn bq_config() -> StateBootstrapConfig {
+        serde_yaml::from_str(
+            r#"
+source: bigquery
+project: my-proj
+schema: silver
+loads:
+  - target_table: sites
+    where: "kind = '{table}' AND available"
+    tables: [one]
+"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn bigquery_source_needs_no_url_but_needs_project_and_dataset() {
+        let cfg = bq_config();
+        cfg.validate().unwrap();
+        assert_eq!(
+            cfg.query_for("one", &cfg.loads[0]),
+            "SELECT * FROM `my-proj.silver.one` WHERE kind = 'one' AND available"
+        );
+
+        let mut no_project = bq_config();
+        no_project.project.clear();
+        assert!(no_project.validate().unwrap_err().to_string().contains("project"));
+
+        let mut no_dataset = bq_config();
+        no_dataset.schema.clear();
+        assert!(no_dataset.validate().unwrap_err().to_string().contains("dataset"));
+
+        let mut bad_project = bq_config();
+        bad_project.project = "p`; DROP".into();
+        assert!(bad_project.validate().is_err());
     }
 
     #[test]

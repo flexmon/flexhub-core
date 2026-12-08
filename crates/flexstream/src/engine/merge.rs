@@ -963,7 +963,10 @@ async fn flush_merged_window(
         // Try to read existing per-table manifest
         let mut manifest_opt: Option<crate::sink::manifest::StreamingManifest> = None;
         if let Ok(existing_bytes) = gcs_writer.read_bytes(&manifest_path).await {
-            if let Ok(m) = serde_json::from_slice::<crate::sink::manifest::StreamingManifest>(&existing_bytes) {
+            if let Ok(mut m) = serde_json::from_slice::<crate::sink::manifest::StreamingManifest>(&existing_bytes) {
+                // Also repairs a manifest written before the file patterns were
+                // retargeted: its table name is right but its patterns are not.
+                m.retarget_table(&key.table_name);
                 manifest_opt = Some(m);
             }
         }
@@ -973,8 +976,9 @@ async fn flush_merged_window(
             let pipeline_manifest_path = format!("{}.manifest.json", pipeline_name);
             if let Ok(existing_bytes) = gcs_writer.read_bytes(&pipeline_manifest_path).await {
                 if let Ok(mut m) = serde_json::from_slice::<crate::sink::manifest::StreamingManifest>(&existing_bytes) {
-                    // Clone from pipeline manifest but set correct table name
-                    m.table = key.table_name.clone();
+                    // Clone from pipeline manifest, then point it at this table: the
+                    // name AND the file patterns (`{pipeline}-{table}-w…`).
+                    m.retarget_table(&key.table_name);
                     manifest_opt = Some(m);
                 }
             }

@@ -7,6 +7,7 @@
 //!   - LEFT-join semantics: non-matching rows get null-filled enriched columns
 //!   - table_name and epoch are preserved in the output StageBatch
 //!   - Multiple join ops are applied in sequence on the same batch
+//!   - `prefer_match` and `match_mode` reach the probe
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -15,6 +16,7 @@ use arrow::array::{Array, Float64Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 
+use flexstream::config::pipeline::TemporalMatchMode;
 use flexstream::engine::join::LookupValue;
 use flexstream::engine::stage::{Stage, StageBatch, StageContext};
 use flexstream::engine::stages::temporal_join::{PreferMatch, TemporalJoinOp, TemporalJoinStage};
@@ -70,6 +72,7 @@ async fn test_temporal_join_stage_enriches_matching_rows() {
             join_key_column: "macaddr".into(),
             target_ts_column: "record_ts".into(),
             max_lag_secs: 300,
+            match_mode: TemporalMatchMode::Nearest,
             prefer_match: None,
         }],
     };
@@ -105,6 +108,7 @@ async fn test_temporal_join_stage_null_fills_no_match() {
             join_key_column: "macaddr".into(),
             target_ts_column: "record_ts".into(),
             max_lag_secs: 300,
+            match_mode: TemporalMatchMode::Nearest,
             prefer_match: None,
         }],
     };
@@ -140,6 +144,7 @@ async fn test_temporal_join_stage_stale_entry_beyond_max_lag_gives_null() {
             join_key_column: "macaddr".into(),
             target_ts_column: "record_ts".into(),
             max_lag_secs: 300,
+            match_mode: TemporalMatchMode::Nearest,
             prefer_match: None,
         }],
     };
@@ -171,6 +176,7 @@ async fn test_temporal_join_stage_missing_key_column_returns_error() {
             join_key_column: "nonexistent_column".into(),
             target_ts_column: "record_ts".into(),
             max_lag_secs: 300,
+            match_mode: TemporalMatchMode::Nearest,
             prefer_match: None,
         }],
     };
@@ -200,6 +206,7 @@ async fn test_temporal_join_stage_preserves_table_name_and_epoch() {
             join_key_column: "macaddr".into(),
             target_ts_column: "record_ts".into(),
             max_lag_secs: 300,
+            match_mode: TemporalMatchMode::Nearest,
             prefer_match: None,
         }],
     };
@@ -247,6 +254,7 @@ async fn test_temporal_join_stage_multiple_ops_applied_in_sequence() {
                 join_key_column: "macaddr".into(),
                 target_ts_column: "record_ts".into(),
                 max_lag_secs: 300,
+                match_mode: TemporalMatchMode::Nearest,
                 prefer_match: None,
             },
             TemporalJoinOp {
@@ -255,6 +263,7 @@ async fn test_temporal_join_stage_multiple_ops_applied_in_sequence() {
                 join_key_column: "macaddr".into(),
                 target_ts_column: "record_ts".into(),
                 max_lag_secs: 300,
+                match_mode: TemporalMatchMode::Nearest,
                 prefer_match: None,
             },
         ],
@@ -310,6 +319,7 @@ fn ndr_stage(prefer: bool) -> TemporalJoinStage {
             join_key_column: "macaddr".into(),
             target_ts_column: "record_ts".into(),
             max_lag_secs: 300,
+            match_mode: TemporalMatchMode::Nearest,
             prefer_match: prefer.then(|| PreferMatch { left_column: "bsid".into(), value_idx: 0 }),
         }],
     }
@@ -352,4 +362,60 @@ fn test_temporal_join_config_prefer_match_is_optional() {
         &format!("{base}prefer_match: {{ left: bsid, right: carrier_id }}\n")).unwrap();
     let pm = on.prefer_match.unwrap();
     assert_eq!((pm.left.as_str(), pm.right.as_str()), ("bsid", "carrier_id"));
+}
+
+// ─── match_mode: at_or_before never uses an entry after target_ts ────────────
+
+#[tokio::test]
+async fn test_temporal_join_stage_at_or_before() {
+    let table = Arc::new(TemporalLookupTable::new(
+        vec!["carrier_id".into()],
+        vec![DataType::Utf8],
+        3600,
+        86400,
+    ));
+    table.upsert("aabb".into(), vec![LookupValue::Utf8("A".into())], 1000);
+    table.upsert("aabb".into(), vec![LookupValue::Utf8("B".into())], 1100);
+    let stage = TemporalJoinStage {
+        joins: vec![TemporalJoinOp {
+            alias: "mmcms".into(),
+            lookup_table: table,
+            join_key_column: "macaddr".into(),
+            target_ts_column: "record_ts".into(),
+            max_lag_secs: 60,
+            match_mode: TemporalMatchMode::AtOrBefore,
+            prefer_match: None,
+        }],
+    };
+
+    // 1050: A is 50s old (B is equally near but after) → A.
+    // 1090: B is 10s ahead, A is 90s old (> 60s lag) → null; nearest would pick B.
+    // 1100: B, equal timestamp. 990: only after-entries exist → null.
+    let batch = make_batch(&[Some("aabb"); 4], &[1050, 1090, 1100, 990]);
+    let out = stage.process(StageBatch::new(batch, 0), &test_ctx()).await.unwrap();
+    let c = out[0].batch.column(out[0].batch.schema().index_of("carrier_id").unwrap())
+        .as_any().downcast_ref::<StringArray>().unwrap();
+    let got: Vec<Option<&str>> = (0..c.len()).map(|i| (!c.is_null(i)).then(|| c.value(i))).collect();
+    assert_eq!(got, [Some("A"), None, Some("B"), None]);
+}
+
+#[test]
+fn test_temporal_join_config_right_ts_field_and_match_mode_defaults() {
+    use flexstream::config::pipeline::TemporalJoinConfig;
+    let base = "source: mmcms\non: [{ left: macaddr, right: macaddress }]\nselect: [carrier_id]\nleft_ts_field: bucket_ts\n";
+    let parse = |extra: &str| -> TemporalJoinConfig {
+        serde_yaml::from_str(&format!("{base}{extra}")).unwrap()
+    };
+
+    let default = parse("");
+    assert_eq!(default.right_ts_field, "record_ts");
+    assert_eq!(default.match_mode, TemporalMatchMode::Nearest);
+
+    assert_eq!(parse("right_ts_field: event_ts\n").right_ts_field, "event_ts");
+    assert_eq!(parse("match_mode: nearest\n").match_mode, TemporalMatchMode::Nearest);
+    assert_eq!(parse("match_mode: at_or_before\n").match_mode, TemporalMatchMode::AtOrBefore);
+
+    let unknown: Result<TemporalJoinConfig, _> =
+        serde_yaml::from_str(&format!("{base}match_mode: at_or_after\n"));
+    assert!(unknown.is_err(), "at_or_after is not a supported match_mode");
 }

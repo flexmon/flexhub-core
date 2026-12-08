@@ -740,7 +740,6 @@ impl TuningMonitor {
     fn snapshot_consumed(&self) -> u64 {
         // Sum across all partition labels by collecting the metric family
         let mut total = 0u64;
-        self.metrics.records_consumed.with_label_values(&["0"]).get();
         // Use the metric family to iterate all label combinations
         let metric_families = self.metrics.registry.gather();
         for mf in &metric_families {

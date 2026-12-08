@@ -18,72 +18,68 @@ an unchanged engine version.
 
 ## [Unreleased]
 
+### Changed
+
+- A librdkafka `BrokerTransportFailure` global error (one broker dropped its connections — a rolling
+  broker restart — and librdkafka reconnects on its own) logs at `warn` instead of `error`. Every other
+  global error, including `AllBrokersDown` and authentication failures, still logs at `error`.
+
 ### Added
 
-- **flexdb-wasm Arrow datasets** — `openArrowDataset(name, ipcBytes, retain?)`
-  stores a query result (e.g. a FlexDB `/query` Arrow IPC response) in the
-  FlexStore as a SQL table under the store's budget, eviction, holds and
-  `stats()`. A stream payload is decoded in place, so the only copy is the one
-  into wasm. `appendArrow` and `trimArrow` slide a live window inside the store
-  without re-registering the table; `retainArrowDataset` / `releaseArrowDataset`
-  hold it. `closeDataset` frees either kind. `FlexWorkerEngine.openArrowDataset`
-  / `appendArrow` (and `callTransfer`) transfer the bytes to the worker instead
-  of copying them. `registerArrowIpc` now creates the schema of a qualified name.
-- **flexdb-wasm `filterPlacement(sql, predicate)`** — whether filtering a
-  query's output selects the same rows as injecting the predicate at its tables'
-  scans, decided by DataFusion's optimizer (pass-through columns and GROUP BY
-  keys pass; aggregated, computed and windowed outputs do not). Queries with a
-  LIMIT are always refused: DataFusion 46 pushes filters below a top-N sort.
+- `derive` has `JSON_SET(json_col, 'key', value_col)`: sets a string key in a JSON-object
+  column. A new key is appended to the original text (key order and formatting kept); a
+  null value leaves the row unchanged, a null JSON becomes a one-key object, and text that
+  is not a JSON object passes through.
+- Per-source consumer stall detection. Every Kafka consumer (primary, union and
+  join sources) tracks its own progress, and `/healthz` returns 503 when a source
+  is stuck: its consumer exited or hit a fatal librdkafka error (e.g.
+  FencedInstanceId), it has had no partitions for longer than
+  `STUCK_THRESHOLD_SECS`, or it has received nothing for longer than that while
+  the broker reports unread messages for it (`fetch_watermarks`, asked only of an
+  idle source, at most once a minute), or it is idle and that broker query has
+  itself been failing for longer than the threshold (librdkafka 2.12+ can drop
+  every broker and stop re-bootstrapping after a Metadata response listing no
+  brokers, confluentinc/librdkafka#5301). A consumer that exited or hit a fatal error (also while still waiting for its
+  first assignment) fails `/healthz` at once, without the 300 s warm-up. Waiting on a full channel (backpressure)
+  and quiet topics count as healthy. New gauges `flexstream_source_seconds_since_message`,
+  `flexstream_source_assigned_partitions`, `flexstream_source_unread_messages` and
+  `flexstream_source_stuck`, labelled by `{source, topic}`. Test hook
+  `FLEXSTREAM_TEST_PAUSE_SOURCE=<source>[:after_secs]` pauses one consumer, where `<source>` is the
+  gauge label (`0`, `1`.., or `join:<alias>` for join sources).
+  `STUCK_THRESHOLD_SECS=0` turns the restart off (`/healthz` stays 200 and logs the
+  stuck source as a warning; the gauges keep reporting), an escape for a job that
+  restarts in a loop.
+- A source with no partitions for 60 s compares the group's members subscribed to
+  its topic with the topic's partition count, and warns when there are more members
+  than partitions (those members never get a partition, so the liveness check would
+  restart them repeatedly). Checked at most every 5 min; classic group protocol only.
+- `KAFKA_CLIENT_RACK` sets the consumers' `client.rack` (fetch from the in-zone
+  replica, leader or follower). `auto` reads the node's zone from the GCE metadata
+  server on every process start (e.g. `us-east4-a`, matching brokers that use
+  `topology.kubernetes.io/zone` as `broker.rack`); a lookup failure logs a warning
+  and leaves it unset. Unset keeps the previous behaviour.
+- `KAFKA_GROUP_INSTANCE_ID=none` (or empty) turns static group membership off.
+  Recommended with `group.protocol=consumer`, which fences a member rejoining with a
+  still-registered id (`UNRELEASED_INSTANCE_ID`).
+- Checkpoints record an event-time watermark per `(topic, partition)`
+  (`kafka_topic_watermarks`). On restart each latest-offset source is judged
+  against its own `max_replay_seconds`: only the stale partitions seek to End and
+  the fresh sources replay from their checkpoint offsets
+  (`checkpoint_recovery_total{result="stale_seek_end_source"}`). Checkpoints
+  without the field use the previous job-wide decision.
 
-- **flexstream `acoustic_locate`** — new stage: locates and tracks sound sources
-  from many fixed acoustic sensors' detections (arrival time on a shared clock,
-  level, frequency, classifier) per slot of event time. Fixes by time difference
-  of arrival in 3D (linearised minimal sets from the sensors nearest the first
-  hearing, weighted least squares, leave-one-out outliers), checked against
-  negative evidence (working sensors nearby that heard nothing) and the Doppler
-  shifts of one moving source, which also give a new track its velocity. Kalman
-  tracks claim their own sounds first from their predicted position — what keeps
-  a dense stream of sources apart — and are classed (drone / decoy / missile by
-  speed, classifier vote and Doppler-corrected source frequency) with a predicted
-  target and ETA. Emits `tracks` (tentative, tracking, coasting), `contacts`
-  (sensor → track) and/or `fixes`.
-- **flexstream `thermal_triangulate`** — new stage: fuses the heat peaks of many
-  moving thermal sensors into located fixes per slot of event time (3D ray
-  association and least-squares intersection with per-ray noise), classifies
-  them, scores anomalies from GeoJSON zones and per-place state (stationary,
-  growing fire, crowd, unclassified), and emits fixes and/or one row per H3 cell
-  (`h3_cell_id` UInt64) for `window_assign` → H3F. Per-place dwell counts only a
-  steady presence, so passing traffic is not a stationary source; classes can
-  require a dwell (`min_dwell_s`; fire: 5 s).
-- **flexstream `anomaly_score`** — new stage: per-key statistical baselines on
-  numeric columns (exponentially weighted mean/variance in event time or per
-  sample), scoring each row before it is learned: z, one-sided CUSUM for slow
-  drifts, and a peer-group z (`peer.key`, e.g. every unit on the same ship).
-  Appends `<metric>_z` / `_cusum` / `_peer_z`, `anomaly_score` (0..1) and
-  `anomaly_reason`; `skip_when` / `settle_when` conditions; `emit: anomalous`
-  keeps only flagged rows. Departures are learned clipped to the threshold.
-- **Fix: one-epoch GFB files had no geometry** — a GFB output with one epoch per
-  file (`shard_period` = `epoch_interval`, and the unmerged per-partition path)
-  wrote its batch without building `longitude` / `latitude` [/ `altitude`] from
-  `geometry.position_columns`, so FlexDB read every position as (0, 0) and Globe
-  Trotter found none. The one-epoch path now adds them as the multi-epoch path
-  does (`flex_format::encode::encode_record_batch_with_geometry_as`); a missing
-  position column is an error.
-- **flexstream `track_behaviour`: open alerts restate every `repeat`** — a sweep
-  restates any open alert its rule has not re-evaluated (e.g. a lane departure only
-  re-checks on entering a new cell), so windowed consumers see each open alert in
-  every window.
-- **flexstream `h3_enrich` `format: uint64`** — a level can be written as the
-  64-bit index (`UInt64`) instead of the hex string: the H3F key (`h3_cell_id`)
-  and a `window_assign` group key, so positions can be counted per cell into H3F.
-- **flexstream `track_behaviour`** — new stage: behaviour rules over moving
-  entities, emitting alert rows (`start` / `active` every `repeat` / `end`):
-  dark periods scored by learned per-cell coverage and receiver-network zones;
-  loitering and encounters (spatial hash) outside excluded zones; GeoJSON zone
-  rules by type and status; lane departures against charted lanes and learned
-  transits; position jumps (a one-report glitch is dropped, a consistent
-  displaced track is raised); identity changes. Zones from GeoJSON polygons or
-  points with a radius.
+- `state_bootstrap` can read from BigQuery: `source: bigquery` with `project` and
+  `schema` (the dataset) instead of `url`. Tables are read as
+  `` `project.dataset.table` ``; `where` is passed through as BigQuery SQL.
+- `direct_state_update` `updates:` entries take `source_index`, which matches the
+  batch's `__source_index__` (0 = primary source, N = `union_sources[N-1]`), so an
+  event source in a union can keep a state table current. New
+  `pass_through_unmatched: true` forwards batches no update matches instead of
+  dropping them, so the primary source can flow on to `enrich`.
+- `startup_replay_seconds` on any source starts the consumer that many seconds
+  back (`offsets_for_times`) instead of at the tail, to cover the gap between a
+  `state_bootstrap` snapshot and consumer start.
+
 - `derive` `CONCAT` takes any number of arguments (at least 2), mixing columns
   and quoted literals in any order: `CONCAT(site, ':', unit, ':', slot)`. This
   builds a single key column from several columns, e.g. for `entity_key`.
@@ -196,30 +192,67 @@ an unchanged engine version.
   `live.epochInterval` is the file length, and the epoch step is
   `epochInterval / shardEpochs`. Manifests with `shardInterval`, or without
   `shardEpochs`, are read as before.
+- `direct_state_update` per-batch diagnostics log at `debug` instead of `warn`.
 
 ### Fixed
 
-<<<<<<< HEAD
-- FlexStream `window_assign` groups by UInt64 columns (e.g. an H3 cell id a
-  stage computed); such a key used to read as NULL and collapse every row of a
-  window into one group.
-- FlexStream `window_assign` and `expression` read Float32 columns (Avro
-  `float`); their values used to read as 0.
-- FlexStream `type_cast` casts UInt64 to Int64 (same bits), for sinks with no
-  unsigned 64-bit type such as Avro `long`.
-- FlexDB serves `h3f-streaming` and `dgf-streaming` tables with the H3F / DGF
-  providers (`h3_cell_id` and all); they used to be read as MFB.
-=======
+- `/healthz` never failed: its stuck check read `last_consumed_at` and
+  `startup_at`, which nothing wrote. It now uses the per-source check above, with
+  `STUCK_THRESHOLD_SECS` defaulting to 180 s (was 600 s). Detection plus three
+  failed probes and the restart add ~75 s, so the restart lands at ~255 s, below
+  the default `max_replay_seconds` (300 s), and replays instead of seeking to End.
+- Restarting a union job after one source stalled replayed that source's whole
+  backlog into windows already written. The checkpoint watermark was keyed by
+  partition only, so with single-partition topics the job looked as fresh as the
+  last source to send a batch.
+- `state_enrich` logged per-batch diagnostics at WARN (every call, every state
+  field, and a ~5 KB full-schema dump per batch) and `type_cast` logged every cast
+  at INFO: ~3.5 MB/min on a mach3 job, so pod logs rotated within a minute or two.
+  They are now `debug` (schema dump `trace`), and the every-500-calls state-map
+  coverage scan only runs when debug logging is on.
+- The "Consumer IDLE" log now reports the topic, the source index and the
+  assigned partition count; its `partitions` field counts only partitions with
+  buffered rows.
+
+- FlexStream no longer drops a whole JSON document because it contains an
+  integer wider than 64 bits (e.g. `18446744073709552000`, a u64 sentinel
+  rounded through a double). Such values now parse as `f64`, in `json_unnest`
+  and every other simd-json stage. Rows that still fail to parse are logged at
+  `warn` and counted in `flexstream_warnings_total{category="json_unnest_parse"}`
+  instead of being skipped with only a debug log.
+- FlexStream's per-table manifest for a `json_unnest` sub-table names that
+  table's files. A sub-table manifest is cloned from the pipeline-level one and
+  only `table` was replaced, so `live.filePattern` stayed `{pipeline}-w…`
+  while the shards are `{pipeline}-{table}-w…`: readers built file names that do
+  not exist and found no data (FlexDB returned 0 rows for such tables).
+  `StreamingManifest::retarget_table` recomputes
+  both patterns, and the one-shot column backfill now applies it to an existing
+  per-table manifest too, so manifests already written wrong are repaired on the
+  next start of the pipeline.
 - FlexLog receiver mode writes `<pipeline>.manifest.json` beside the first
   shard it flushes, if none exists. A pipeline served only by a receiver (the
   distributed agent → receiver topology) wrote shards but no manifest, and
   FlexDB skips a table with no manifest, so its logs were not queryable. An
   existing manifest is never overwritten (`GcsWriter::ensure_manifest`).
 
->>>>>>> develop
 - FlexDB's catalog matches `h3f-streaming` and `dgf-streaming` manifests (the
   formats FlexStream writes) to the `h3f` / `dgf` catalog formats; directory
   discovery skipped them.
+
+- Rows from window groups restored after a restart keep their text Last/First
+  values (e.g. `source_type`), their Mid value and their COUNT DISTINCT sets. The
+  SIGTERM checkpoint only stored numeric accumulator fields, so those came back
+  NULL / reset on every restart of a windowed job. They are now written to a
+  `window-extras` sidecar file and applied right after the window restore; older
+  checkpoints restore as before and older images ignore the file (CPENG-1281).
+- The shared state behind `slot_window_state_update`, `direct_state_update` and
+  `state_enrich` is saved with every checkpoint and loaded back on restart. It
+  was memory-only, so each restart left state-enriched fields NULL until every
+  key reported again. Pipelines without those stages write no extra file.
+- `shared_state_ttl_secs` is applied: every 60 s, shared-state entries not
+  updated within the TTL are evicted, and entries already that old are skipped
+  on restore. It was documented but never used, so the maps only grew. `0`
+  (the default) still means no eviction.
 - The streaming manifest no longer declares an unrecognised list inner type as
   `list_string`, which had silently mistyped struct-array columns.
 - FlexDB `now()` is Stable and folds to the query start time at planning, so

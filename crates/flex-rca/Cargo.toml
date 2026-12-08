@@ -2,6 +2,7 @@
 name = "flex-rca"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Shared Bayesian RCA Engine and CMDB Topology for Flex ecosystem"
 authors = ["Flex Ecosystem Contributors"]
 

@@ -248,6 +248,25 @@ impl StreamingManifest {
         }
     }
 
+    /// Point this manifest at `table` of its pipeline: set the table name and make
+    /// the live and merged file patterns name that table's files, exactly as
+    /// `from_config` would for it. A manifest cloned from the pipeline-level one
+    /// carries `{pipeline}-w…`, which matches no file when the pipeline writes one
+    /// table per `json_unnest` entry (`{pipeline}-{table}-w…`), so readers find no
+    /// shards. Idempotent. A pattern in a sub-directory (a `-late` manifest) is
+    /// left as it is.
+    pub fn retarget_table(&mut self, table: &str) {
+        self.table = table.to_string();
+        let prefix = Self::file_prefix(&self.pipeline, table);
+        for (grain, infix) in [(&mut self.live, ""), (&mut self.merged, "-merged")] {
+            if grain.file_pattern.contains('/') {
+                continue;
+            }
+            let ext = grain.file_pattern.rsplit('.').next().unwrap_or("shd3").to_string();
+            grain.file_pattern = format!("{prefix}{infix}-w{{window_start}}.{ext}");
+        }
+    }
+
     /// Create a late data manifest from a primary manifest.
     pub fn late_from_primary(primary: &StreamingManifest) -> Self {
         let mut late = primary.clone();
@@ -934,6 +953,50 @@ temporal_columns: []
             "Merged pattern '{}' should start with single pipeline name",
             manifest.merged.file_pattern
         );
+    }
+
+    #[test]
+    fn test_retarget_table_names_the_sub_table_files() {
+        // A sub-table manifest cloned from the pipeline-level one carries
+        // `{pipeline}-w…`, which matches no file when the pipeline writes one
+        // table per json_unnest entry (`{pipeline}-{table}-w…`).
+        let pipeline_level = StreamingManifest::from_config(
+            "site-flat", "site-flat",
+            &test_output_config(), &test_manifest_config(), None,
+        );
+        assert_eq!(pipeline_level.live.file_pattern, "site-flat-w{window_start}.shd4");
+
+        let mut sub = pipeline_level.clone();
+        sub.retarget_table("east");
+        assert_eq!(sub.table, "east");
+        assert_eq!(sub.live.file_pattern, "site-flat-east-w{window_start}.shd4");
+        assert_eq!(sub.merged.file_pattern, "site-flat-east-merged-w{window_start}.shd4");
+
+        // Same result as building the table's manifest directly.
+        let direct = StreamingManifest::from_config(
+            "site-flat", "east",
+            &test_output_config(), &test_manifest_config(), None,
+        );
+        assert_eq!(sub.live.file_pattern, direct.live.file_pattern);
+        assert_eq!(sub.merged.file_pattern, direct.merged.file_pattern);
+
+        // Idempotent, and a table that is the pipeline stays un-doubled.
+        sub.retarget_table("east");
+        assert_eq!(sub.live.file_pattern, direct.live.file_pattern);
+        let mut same = pipeline_level.clone();
+        same.retarget_table("site-flat");
+        assert_eq!(same.live.file_pattern, "site-flat-w{window_start}.shd4");
+    }
+
+    #[test]
+    fn test_retarget_table_leaves_late_manifest_alone() {
+        let primary = StreamingManifest::from_config(
+            "iot", "iot", &test_output_config(), &test_manifest_config(), None,
+        );
+        let mut late = StreamingManifest::late_from_primary(&primary);
+        let before = (late.live.file_pattern.clone(), late.merged.file_pattern.clone());
+        late.retarget_table("iot-late");
+        assert_eq!((late.live.file_pattern, late.merged.file_pattern), before);
     }
 
     #[test]

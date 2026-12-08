@@ -26,6 +26,7 @@
 //! ```
 
 use anyhow::{Context, Result};
+use crate::state::shared_state::{DirectMap, SharedStateSnapshot, SlotMap};
 use arrow::array::*;
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
@@ -52,6 +53,66 @@ pub struct EmittedWindow {
     pub keys: Vec<String>,
 }
 
+/// Per-aggregation state of one window group that the window MFB can't hold
+/// (it stores 9 Float64 fields per accumulator). Only the parts that are set
+/// are written.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AggExtra {
+    /// Aggregation index (position in `GroupAccumulator.columns`).
+    pub i: usize,
+    /// Last/First value of a text column (`GroupAccumulator.string_columns[i]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s: Option<String>,
+    /// Mid value and its distance to the window centre.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mid: Option<(f64, i64)>,
+    /// COUNT DISTINCT set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distinct: Option<Vec<String>>,
+}
+
+/// Window-group state written next to the window MFB in the SIGTERM checkpoint
+/// (`sigterm/window-extras-<ts>.json`) and applied right after the MFB restore.
+/// Without it, restored groups emitted NULL text Last/First columns (e.g.
+/// source_type), lost their Mid value and restarted COUNT DISTINCT from empty
+/// (CPENG-1281). A sidecar file rather than extra MFB columns: restore derives
+/// the aggregation count from the MFB column count, so an older image rolled
+/// back onto a newer checkpoint keeps working (it simply ignores this file).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WindowGroupExtras {
+    pub start: i64,
+    pub end: i64,
+    /// Compact group key (`GroupKey::compact_str`).
+    pub key: String,
+    pub aggs: Vec<AggExtra>,
+}
+
+/// Collect the window-group state the MFB can't hold; groups with none are skipped.
+pub fn collect_window_extras(windows: &[(WindowKey, Arc<SharedWindowAggState>)]) -> Vec<WindowGroupExtras> {
+    let mut out = Vec::new();
+    for (wk, state) in windows {
+        for entry in state.groups.iter() {
+            let acc = entry.value();
+            let mut aggs = Vec::new();
+            for (i, col) in acc.columns.iter().enumerate() {
+                let extra = AggExtra {
+                    i,
+                    s: acc.string_columns.get(i).cloned().flatten(),
+                    mid: (col.best_mid_distance != i64::MAX).then_some((col.mid, col.best_mid_distance)),
+                    distinct: col.distinct_values.as_ref().map(|set| set.iter().cloned().collect()),
+                };
+                if extra.s.is_some() || extra.mid.is_some() || extra.distinct.is_some() {
+                    aggs.push(extra);
+                }
+            }
+            if !aggs.is_empty() {
+                out.push(WindowGroupExtras { start: wk.start, end: wk.end, key: entry.key().compact_str().to_string(), aggs });
+            }
+        }
+    }
+    out
+}
+
 /// Checkpoint metadata — serialized as JSON alongside state files.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckpointMeta {
@@ -71,6 +132,13 @@ pub struct CheckpointMeta {
     /// Empty for checkpoints written before this field was added.
     #[serde(default)]
     pub kafka_topic_offsets: Vec<TopicOffset>,
+    /// Event-time watermark per source partition: `(topic, partition, epoch of
+    /// the last batch)`, in the same units as `event_time_watermark`. Recovery
+    /// uses it to decide staleness per source, so one stalled source among
+    /// fresh ones seeks to End instead of replaying its whole backlog into
+    /// windows already written (CPENG-1372). Empty for older checkpoints.
+    #[serde(default)]
+    pub kafka_topic_watermarks: Vec<TopicOffset>,
     /// GCS path to LAG state JSON.
     pub lag_state_path: Option<String>,
     /// GCS path to GFB position cache JSON.
@@ -104,6 +172,16 @@ pub struct CheckpointMeta {
     /// file; it is None for every other job and for older checkpoints.
     #[serde(default)]
     pub emitted_state_path: Option<String>,
+    /// GCS path of the shared slot/direct state snapshot (both tiers). Written
+    /// only by pipelines whose shared maps are non-empty (slot/direct state
+    /// stages); None for every other job and for older checkpoints.
+    #[serde(default)]
+    pub shared_state_path: Option<String>,
+    /// GCS path of the window-group state the window MFB can't hold (text
+    /// Last/First, Mid, COUNT DISTINCT; sigterm tier only, CPENG-1281). None
+    /// for jobs without windows or without such state, and for older checkpoints.
+    #[serde(default)]
+    pub window_extras_path: Option<String>,
 }
 
 // ─── Latest Pointer ───
@@ -147,6 +225,10 @@ pub struct CheckpointWriter {
     gcs_writer: Arc<GcsWriter>,
     /// Rolling window of recent boundary checkpoint epochs for cleanup.
     boundary_epochs: std::collections::VecDeque<i64>,
+    /// Shared slot/direct state maps, snapshotted into every checkpoint when attached.
+    shared_state: Option<(SlotMap, DirectMap)>,
+    /// Per-source watermarks for the next checkpoint (see `CheckpointMeta::kafka_topic_watermarks`).
+    topic_watermarks: std::sync::Mutex<Vec<TopicOffset>>,
 }
 
 impl CheckpointWriter {
@@ -156,7 +238,39 @@ impl CheckpointWriter {
             gcs_base: gcs_base.to_string(),
             gcs_writer,
             boundary_epochs: std::collections::VecDeque::with_capacity(MAX_BOUNDARY_CHECKPOINTS + 1),
+            shared_state: None,
+            topic_watermarks: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Set the per-source watermarks recorded by the next checkpoint write.
+    pub fn set_topic_watermarks(&self, watermarks: Vec<TopicOffset>) {
+        if let Ok(mut w) = self.topic_watermarks.lock() {
+            *w = watermarks;
+        }
+    }
+
+    fn topic_watermarks(&self) -> Vec<TopicOffset> {
+        self.topic_watermarks.lock().map(|w| w.clone()).unwrap_or_default()
+    }
+
+    /// Include the shared slot/direct state maps in every checkpoint (CPENG-1261).
+    pub fn attach_shared_state(&mut self, slot: SlotMap, direct: DirectMap) {
+        self.shared_state = Some((slot, direct));
+    }
+
+    /// Write the shared state snapshot to `path` if the maps are attached and non-empty.
+    async fn write_shared_state(&self, path: String, gcs_writes: &mut Vec<(String, u64)>) -> Result<(Option<String>, u64)> {
+        let Some((slot, direct)) = self.shared_state.as_ref() else { return Ok((None, 0)) };
+        let snapshot = SharedStateSnapshot::capture(slot, direct);
+        if snapshot.is_empty() {
+            return Ok((None, 0));
+        }
+        let json = serde_json::to_vec(&snapshot).context("Failed to serialize shared state")?;
+        let ms = self.timed_write(&path, &json).await.context("Failed to write shared state to GCS")?;
+        gcs_writes.push(("shared_state_json".to_string(), ms));
+        info!(slot_keys = snapshot.slot.len(), direct_keys = snapshot.direct.len(), bytes = json.len(), gcs_ms = ms, "Checkpoint: shared state written");
+        Ok((Some(path), json.len() as u64))
     }
 
     /// Hydrate the boundary_epochs deque from existing GCS checkpoint files
@@ -187,6 +301,7 @@ impl CheckpointWriter {
                     let paths = [
                         format!("{}/boundary/lag-{}.json", self.gcs_base, old_epoch),
                         format!("{}/boundary/gfb-cache-{}.json", self.gcs_base, old_epoch),
+                        format!("{}/boundary/shared-state-{}.json", self.gcs_base, old_epoch),
                         format!("{}/boundary/meta-{}.json", self.gcs_base, old_epoch),
                     ];
                     for path in &paths {
@@ -256,6 +371,10 @@ impl CheckpointWriter {
         let gfb_ms = self.timed_write(&gfb_path, &gfb_json).await?;
         gcs_writes.push(("gfb_json".to_string(), gfb_ms));
 
+        let (shared_state_path, shared_bytes) = self
+            .write_shared_state(format!("{}/boundary/shared-state-{}.json", self.gcs_base, epoch), &mut gcs_writes)
+            .await?;
+
         // Write metadata
         let meta = CheckpointMeta {
             pipeline: self.pipeline.clone(),
@@ -263,6 +382,7 @@ impl CheckpointWriter {
             tier: "boundary".into(),
             kafka_offsets: kafka_offsets.to_vec(),
             kafka_topic_offsets: kafka_topic_offsets.to_vec(),
+            kafka_topic_watermarks: self.topic_watermarks(),
             lag_state_path: Some(lag_path.clone()),
             gfb_cache_path: Some(gfb_path.clone()),
             window_state_path: None,
@@ -271,6 +391,8 @@ impl CheckpointWriter {
             shutdown_trigger: None,
             event_time_watermark,
             emitted_state_path: None,
+            shared_state_path,
+            window_extras_path: None,
         };
         let meta_path = format!("{}/boundary/meta-{}.json", self.gcs_base, epoch);
         let meta_json = serde_json::to_vec(&meta)
@@ -290,7 +412,7 @@ impl CheckpointWriter {
         gcs_writes.push(("latest_json".to_string(), latest_ms));
 
         let lag_keys: usize = lag_snapshots.values().map(|v| v.len()).sum();
-        let total_bytes = lag_json.len() as u64 + gfb_json.len() as u64 + meta_json.len() as u64 + latest_json.len() as u64;
+        let total_bytes = lag_json.len() as u64 + gfb_json.len() as u64 + shared_bytes + meta_json.len() as u64 + latest_json.len() as u64;
         let total_ms = total_start.elapsed().as_millis() as u64;
 
         // ── Rolling cleanup: delete old boundary checkpoints ──
@@ -300,6 +422,7 @@ impl CheckpointWriter {
                 let paths = [
                     format!("{}/boundary/lag-{}.json", self.gcs_base, old_epoch),
                     format!("{}/boundary/gfb-cache-{}.json", self.gcs_base, old_epoch),
+                    format!("{}/boundary/shared-state-{}.json", self.gcs_base, old_epoch),
                     format!("{}/boundary/meta-{}.json", self.gcs_base, old_epoch),
                 ];
                 for path in &paths {
@@ -421,6 +544,27 @@ impl CheckpointWriter {
             }
         }
 
+        // Window-group state the MFB can't hold (text Last/First, Mid, COUNT
+        // DISTINCT). Without it every restart emitted NULL text columns (e.g.
+        // source_type) for the restored windows (CPENG-1281).
+        let mut extras_path = None;
+        if let Some(windows) = window_state {
+            let extras = collect_window_extras(windows);
+            if !extras.is_empty() {
+                let path = format!("{}/sigterm/window-extras-{}.json", self.gcs_base, ts_str);
+                let json = serde_json::to_vec(&extras)?;
+                let ms = self.timed_write(&path, &json).await
+                    .context("Failed to write window extras to GCS")?;
+                gcs_writes.push(("window_extras_json".to_string(), ms));
+                info!(groups = extras.len(), bytes = json.len(), "SIGTERM: window extras written");
+                extras_path = Some(path);
+            }
+        }
+
+        let (shared_state_path, shared_bytes) = self
+            .write_shared_state(format!("{}/sigterm/shared-state-{}.json", self.gcs_base, ts_str), &mut gcs_writes)
+            .await?;
+
         // Write metadata
         let ts = chrono::Utc::now().to_rfc3339();
         let meta = CheckpointMeta {
@@ -429,6 +573,7 @@ impl CheckpointWriter {
             tier: "sigterm".into(),
             kafka_offsets: kafka_offsets.to_vec(),
             kafka_topic_offsets: kafka_topic_offsets.to_vec(),
+            kafka_topic_watermarks: self.topic_watermarks(),
             lag_state_path: Some(lag_path),
             gfb_cache_path: Some(gfb_path),
             window_state_path: window_path,
@@ -437,6 +582,8 @@ impl CheckpointWriter {
             shutdown_trigger: Some(shutdown_trigger.to_string()),
             event_time_watermark,
             emitted_state_path: emitted_path,
+            shared_state_path,
+            window_extras_path: extras_path,
         };
         let meta_path = format!("{}/sigterm/meta-{}.json", self.gcs_base, ts_str);
         let meta_json = serde_json::to_vec(&meta)?;
@@ -456,7 +603,7 @@ impl CheckpointWriter {
 
         let lag_keys: usize = lag_snapshots.values().map(|v| v.len()).sum();
         let total_bytes = lag_json.len() as u64 + gfb_json.len() as u64
-            + mfb_compressed_bytes + meta_json.len() as u64 + latest_json.len() as u64;
+            + mfb_compressed_bytes + shared_bytes + meta_json.len() as u64 + latest_json.len() as u64;
         let total_ms = total_start.elapsed().as_millis() as u64;
 
         // ── Cleanup: delete all previous sigterm files ──
@@ -830,6 +977,7 @@ mod tests {
             tier: "sigterm".to_string(),
             kafka_offsets: vec![(0, 12345), (1, 67890), (2, 11111)],
             kafka_topic_offsets: vec![("t.a".to_string(), 0, 12345), ("t.b".to_string(), 0, 555)],
+            kafka_topic_watermarks: vec![("t.a".to_string(), 0, 1779477000), ("t.b".to_string(), 0, 1779390000)],
             lag_state_path: Some("sigterm/lag-20260315T090000.json".to_string()),
             gfb_cache_path: Some("sigterm/gfb-cache-20260315T090000.json".to_string()),
             window_state_path: Some("sigterm/windows-20260315T090000.mfb.gz".to_string()),
@@ -838,6 +986,8 @@ mod tests {
             shutdown_trigger: Some("rollout_restart".to_string()),
             event_time_watermark: Some(1779477000),
             emitted_state_path: Some("sigterm/emitted-20260315T090000.json".to_string()),
+            shared_state_path: Some("sigterm/shared-state-20260315T090000.json".to_string()),
+            window_extras_path: Some("sigterm/window-extras-20260315T090000.json".to_string()),
         };
 
         let json = serde_json::to_vec(&meta).unwrap();
@@ -848,6 +998,7 @@ mod tests {
         assert_eq!(restored.kafka_offsets.len(), 3);
         assert_eq!(restored.kafka_offsets[0], (0, 12345));
         assert_eq!(restored.kafka_topic_offsets[1], ("t.b".to_string(), 0, 555));
+        assert_eq!(restored.kafka_topic_watermarks[1], ("t.b".to_string(), 0, 1779390000));
         assert_eq!(restored.window_group_count, Some(5000));
     }
 

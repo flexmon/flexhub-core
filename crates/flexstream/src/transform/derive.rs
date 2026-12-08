@@ -26,6 +26,10 @@
 //!                                of any type castable to text (incl. dictionary). Null if
 //!                                any column is null. E.g. CONCAT('mcast_', sdfid).
 //!   - IF_NULL(col, 'text')    → Utf8: 'text' where col IS NULL, null elsewhere.
+//!   - JSON_SET(json, 'key', val) → Utf8: the JSON object in `json` with key set to the
+//!                                string `val`. Null val → json unchanged; null json →
+//!                                {"key": val}; text that is not a JSON object → unchanged.
+//!                                A new key is appended to the original text (key order kept).
 //!
 //! Null handling:
 //!   - COALESCE(a, b)          → first non-null of (a, b). Utf8/Dictionary, Int32, or Int64.
@@ -172,6 +176,29 @@ fn parse_concat_args(expr: &str) -> Result<Vec<ConcatArg<'_>>> {
             }
         })
         .collect()
+}
+
+/// One row of JSON_SET. A null value leaves the JSON as is; a null JSON becomes a
+/// one-key object; text that is not a JSON object is left as is. A new key is spliced
+/// in before the closing brace so the original text (key order, number formatting) is
+/// kept; only an existing key forces a re-serialize.
+fn json_set_one(json: Option<&str>, key: &str, value: Option<&str>) -> Option<String> {
+    let Some(value) = value else { return json.map(str::to_string) };
+    let pair = format!("{}:{}", serde_json::Value::from(key), serde_json::Value::from(value));
+    let Some(json) = json else { return Some(format!("{{{pair}}}")) };
+    let mut obj = match serde_json::from_str::<serde_json::Value>(json) {
+        Ok(serde_json::Value::Object(m)) => m,
+        _ => return Some(json.to_string()),
+    };
+    if obj.contains_key(key) {
+        obj.insert(key.to_string(), serde_json::Value::from(value));
+        return Some(serde_json::Value::Object(obj).to_string());
+    }
+    if obj.is_empty() {
+        return Some(format!("{{{pair}}}"));
+    }
+    let close = json.rfind('}').expect("a parsed JSON object ends with '}'");
+    Some(format!("{},{}{}", json[..close].trim_end(), pair, &json[close..]))
 }
 
 /// Parse a function call like "YEAR(win_end)" into ("YEAR", "win_end").
@@ -327,6 +354,39 @@ fn compute_derived(
                 }
                 return Ok((
                     Field::new(&config.output, DataType::Int32, true),
+                    Arc::new(builder.finish()),
+                ));
+            }
+            "JSON_SET" => {
+                let args = parse_concat_args(&config.expr)?;
+                let (json_col, key, value_col) = match args.as_slice() {
+                    [ConcatArg::Column(j), ConcatArg::Literal(k), ConcatArg::Column(v)] => (*j, *k, *v),
+                    _ => return Err(anyhow::anyhow!(
+                        "JSON_SET expects (json_column, 'key', value_column), got {:?}", config.expr
+                    )),
+                };
+                let schema = batch.schema();
+                let text_col = |name: &str| -> Result<StringArray> {
+                    let idx = schema.index_of(name)
+                        .map_err(|_| anyhow::anyhow!("Column '{}' not found for JSON_SET", name))?;
+                    let cast = arrow::compute::cast(batch.column(idx), &DataType::Utf8).map_err(|e| anyhow::anyhow!(
+                        "JSON_SET: column '{}' cannot be rendered as text: {}", name, e
+                    ))?;
+                    Ok(cast.as_any().downcast_ref::<StringArray>().expect("cast to Utf8 yields a StringArray").clone())
+                };
+                let jsons = text_col(json_col)?;
+                let values = text_col(value_col)?;
+                let mut builder = StringBuilder::with_capacity(num_rows, jsons.value_data().len() + num_rows * (key.len() + 16));
+                for i in 0..num_rows {
+                    let json = if jsons.is_null(i) { None } else { Some(jsons.value(i)) };
+                    let value = if values.is_null(i) { None } else { Some(values.value(i)) };
+                    match json_set_one(json, key, value) {
+                        Some(s) => builder.append_value(s),
+                        None => builder.append_null(),
+                    }
+                }
+                return Ok((
+                    Field::new(&config.output, DataType::Utf8, true),
                     Arc::new(builder.finish()),
                 ));
             }
@@ -1133,5 +1193,81 @@ mod tests {
         };
         let err = apply_derive(&batch, &[cfg]).unwrap_err().to_string();
         assert!(err.contains("NULLIF"), "expected NULLIF error, got: {}", err);
+    }
+
+    // ── JSON_SET ────────────────────────────────────────────────────────────
+
+    fn batch_json(json: Vec<Option<&str>>, val: Vec<Option<&str>>) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("config_json", DataType::Utf8, true),
+            Field::new("state", DataType::Utf8, true),
+        ]));
+        RecordBatch::try_new(schema, vec![
+            Arc::new(StringArray::from(json)) as Arc<dyn arrow::array::Array>,
+            Arc::new(StringArray::from(val)) as Arc<dyn arrow::array::Array>,
+        ]).unwrap()
+    }
+
+    fn json_set(batch: &RecordBatch, expr: &str) -> Vec<Option<String>> {
+        let cfg = DeriveConfig { output: "config_json".to_string(), expr: expr.to_string() };
+        let out = apply_derive(batch, &[cfg]).unwrap();
+        let col = out.column_by_name("config_json").unwrap()
+            .as_any().downcast_ref::<StringArray>().unwrap();
+        (0..col.len()).map(|i| if col.is_null(i) { None } else { Some(col.value(i).to_string()) }).collect()
+    }
+
+    const SET_STATE: &str = "JSON_SET(config_json, 'operational_state', state)";
+
+    #[test]
+    fn json_set_appends_key_keeping_original_text() {
+        let b = batch_json(vec![Some(r#"{"b":"1","a":"2"}"#)], vec![Some("disabled")]);
+        assert_eq!(json_set(&b, SET_STATE), vec![Some(r#"{"b":"1","a":"2","operational_state":"disabled"}"#.to_string())]);
+    }
+
+    #[test]
+    fn json_set_null_value_leaves_json_unchanged() {
+        let b = batch_json(vec![Some(r#"{"a":"1"}"#), None], vec![None, None]);
+        assert_eq!(json_set(&b, SET_STATE), vec![Some(r#"{"a":"1"}"#.to_string()), None]);
+    }
+
+    #[test]
+    fn json_set_null_or_empty_object_gets_single_key() {
+        let b = batch_json(vec![None, Some("{}"), Some(" { } ")], vec![Some("enabled"); 3]);
+        let want = Some(r#"{"operational_state":"enabled"}"#.to_string());
+        assert_eq!(json_set(&b, SET_STATE), vec![want.clone(), want.clone(), want]);
+    }
+
+    #[test]
+    fn json_set_replaces_existing_key() {
+        let b = batch_json(vec![Some(r#"{"operational_state":"enabled","a":"1"}"#)], vec![Some("disabled")]);
+        let out = json_set(&b, SET_STATE)[0].clone().unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["operational_state"], "disabled");
+        assert_eq!(v["a"], "1");
+        assert_eq!(v.as_object().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn json_set_escapes_value() {
+        let b = batch_json(vec![Some("{}")], vec![Some(r#"say "hi"\"#)]);
+        let out = json_set(&b, SET_STATE)[0].clone().unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["operational_state"], r#"say "hi"\"#);
+    }
+
+    #[test]
+    fn json_set_non_object_json_is_left_unchanged() {
+        let b = batch_json(vec![Some("not json"), Some("[1,2]")], vec![Some("x"), Some("x")]);
+        assert_eq!(json_set(&b, SET_STATE), vec![Some("not json".to_string()), Some("[1,2]".to_string())]);
+    }
+
+    #[test]
+    fn json_set_wrong_args_is_an_error() {
+        let b = batch_json(vec![Some("{}")], vec![Some("x")]);
+        for expr in ["JSON_SET(config_json, state)", "JSON_SET(config_json, state, state)", "JSON_SET(config_json, 'k', 'lit')"] {
+            let cfg = DeriveConfig { output: "o".to_string(), expr: expr.to_string() };
+            let err = apply_derive(&b, &[cfg]).unwrap_err().to_string();
+            assert!(err.contains("JSON_SET"), "{expr}: {err}");
+        }
     }
 }

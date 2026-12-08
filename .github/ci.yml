@@ -63,7 +63,7 @@ jobs:
                                      protobuf-compiler python3-dev
 
       # flexlog links ONNX Runtime for log classification. The upstream CDN is
-      # unreliable, so pull the release tarball from GitHub and register it with
+      # unreliable, so pull the official NuGet package and register it with
       # ldconfig so the linker finds it on the standard search path.
       #
       # Keep ORT_VERSION in step with the `ort` crate version in Cargo.toml — a
@@ -74,14 +74,13 @@ jobs:
         run: |
           set -euo pipefail
           TMP=$(mktemp -d)
-          curl -fsSL "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-x64-${ORT_VERSION}.tgz" -o "$TMP/ort.tgz"
-          tar -xzf "$TMP/ort.tgz" -C "$TMP"
+          # Official Microsoft NuGet package; the GitHub release URLs now return 404.
+          curl -fsSL "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/${ORT_VERSION}/microsoft.ml.onnxruntime.${ORT_VERSION}.nupkg" -o "$TMP/ort.nupkg"
+          unzip -q -j "$TMP/ort.nupkg" "runtimes/linux-x64/native/libonnxruntime*" -d "$TMP/lib"
           sudo mkdir -p /usr/local/lib/ort
-          sudo cp "$TMP/onnxruntime-linux-x64-${ORT_VERSION}/lib/"libonnxruntime* /usr/local/lib/ort/
-          if [ ! -e /usr/local/lib/ort/libonnxruntime.so ]; then
-            VERSIONED=$(ls /usr/local/lib/ort/libonnxruntime.so.* | head -1 | xargs basename)
-            sudo ln -s "$VERSIONED" /usr/local/lib/ort/libonnxruntime.so
-          fi
+          sudo cp "$TMP/lib/"libonnxruntime* /usr/local/lib/ort/
+          # NuGet ships only libonnxruntime.so; the binaries load it by its SONAME.
+          sudo ln -sf libonnxruntime.so /usr/local/lib/ort/libonnxruntime.so.1
           echo /usr/local/lib/ort | sudo tee /etc/ld.so.conf.d/ort.conf >/dev/null
           sudo ldconfig
           rm -rf "$TMP"

@@ -37,7 +37,8 @@ pub struct FlexStreamMetrics {
     pub registry: Registry,
 
     // ─── Throughput Counters (labeled by partition + table) ───
-    /// Total Kafka records consumed, labeled by {partition}.
+    /// Total Kafka records consumed, labeled by {partition, source_index}.
+    /// source_index: 0 = primary source, 1+ = union sources (union_sources order).
     pub records_consumed: IntCounterVec,
     /// Total output records produced, labeled by {partition, table}.
     pub records_produced: IntCounterVec,
@@ -108,10 +109,18 @@ pub struct FlexStreamMetrics {
     pub pipeline_info: IntGaugeVec,
 
     // ─── Activity Tracking (for liveness) ───
-    /// Unix timestamp (seconds) of the last Kafka batch consumed. 0 = not yet started.
-    pub last_consumed_at: AtomicU64,
-    /// Unix timestamp (seconds) when the pipeline started consuming.
+    /// Unix timestamp (seconds) when the health server started (liveness warm-up).
     pub startup_at: AtomicU64,
+    /// Per-source consumer health, evaluated by `/healthz` (CPENG-1372).
+    pub source_health: crate::source::source_health::SourceHealthRegistry,
+    /// Seconds since each source last received a message, labeled by {source, topic}.
+    pub source_seconds_since_message: IntGaugeVec,
+    /// Partitions assigned to each source, labeled by {source, topic}.
+    pub source_assigned_partitions: IntGaugeVec,
+    /// Unread messages on the broker per source from the last idle check (-1 = unknown).
+    pub source_unread_messages: IntGaugeVec,
+    /// 1 when the source is stuck (would fail liveness), else 0.
+    pub source_stuck: IntGaugeVec,
 
     // ─── Checkpoint Metrics ───
     /// Bytes written per checkpoint, labeled by {tier} (boundary|sigterm).
@@ -182,7 +191,7 @@ impl FlexStreamMetrics {
         let records_consumed = IntCounterVec::new(
             Opts::new("flexstream_records_consumed_total", "Total Kafka records consumed")
                 .const_label("pipeline", pl),
-            &["partition"],
+            &["partition", "source_index"],
         ).unwrap();
         let records_produced = IntCounterVec::new(
             Opts::new("flexstream_records_produced_total", "Total output records produced (post-unnest)")
@@ -289,6 +298,19 @@ impl FlexStreamMetrics {
                 .const_label("pipeline", pl),
             &["partition"],
         ).unwrap();
+
+        let source_gauge = |name: &str, help: &str| IntGaugeVec::new(
+            Opts::new(name, help).const_label("pipeline", pl),
+            &["source", "topic"],
+        ).unwrap();
+        let source_seconds_since_message = source_gauge(
+            "flexstream_source_seconds_since_message", "Seconds since the source last received a message");
+        let source_assigned_partitions = source_gauge(
+            "flexstream_source_assigned_partitions", "Kafka partitions assigned to the source");
+        let source_unread_messages = source_gauge(
+            "flexstream_source_unread_messages", "Unread messages on the broker from the last idle check (-1 = unknown)");
+        let source_stuck = source_gauge(
+            "flexstream_source_stuck", "1 when the source is stuck and liveness fails");
 
         // ─── Health ───
         let event_time_skew_seconds = IntGaugeVec::new(
@@ -430,6 +452,10 @@ impl FlexStreamMetrics {
             Box::new(stage_errors_total.clone()),
             Box::new(stage_rows_in.clone()),
             Box::new(stage_rows_out.clone()),
+            Box::new(source_seconds_since_message.clone()),
+            Box::new(source_assigned_partitions.clone()),
+            Box::new(source_unread_messages.clone()),
+            Box::new(source_stuck.clone()),
         ];
         for collector in registrations {
             registry.register(collector).unwrap();
@@ -479,8 +505,12 @@ impl FlexStreamMetrics {
             stage_errors_total,
             stage_rows_in,
             stage_rows_out,
-            last_consumed_at: AtomicU64::new(0),
             startup_at: AtomicU64::new(0),
+            source_health: Default::default(),
+            source_seconds_since_message,
+            source_assigned_partitions,
+            source_unread_messages,
+            source_stuck,
         }
     }
 
@@ -491,21 +521,56 @@ impl FlexStreamMetrics {
             .with_label_values(&[format, mode])
             .set(1);
     }
+
+    /// Evaluate every registered source, refresh the per-source gauges, and
+    /// return `(source, topic, reason, terminal)` for each stuck source.
+    /// `terminal` = the consumer exited or hit a fatal error: never a false
+    /// positive, so `/healthz` fails on it without waiting for the warm-up.
+    pub fn stuck_sources(&self, threshold_secs: i64) -> Vec<(String, String, String, bool)> {
+        use crate::source::source_health::{now_secs, stuck_reason, SourceState};
+        let now = now_secs();
+        let mut stuck = Vec::new();
+        for h in self.source_health.all() {
+            let snap = h.snapshot(now);
+            let labels = [h.source_label.as_str(), h.topic.as_str()];
+            self.source_seconds_since_message.with_label_values(&labels).set(snap.idle_secs);
+            self.source_assigned_partitions.with_label_values(&labels).set(snap.assigned_partitions);
+            self.source_unread_messages.with_label_values(&labels).set(snap.unread_messages);
+            let reason = stuck_reason(&snap, threshold_secs);
+            self.source_stuck.with_label_values(&labels).set(reason.is_some() as i64);
+            if let Some(r) = reason {
+                let terminal = matches!(snap.state, SourceState::Exited(_) | SourceState::Fatal(_));
+                stuck.push((h.source_label.clone(), h.topic.clone(), r, terminal));
+            }
+        }
+        stuck
+    }
 }
 
 /// Start the health/metrics HTTP server on the given port.
 ///
 /// Endpoints:
-/// - `GET /healthz` — Kubernetes liveness probe; returns 503 if no records consumed
-///                    for longer than `STUCK_THRESHOLD_SECS` (default 600s) after warmup.
+/// - `GET /healthz` — Kubernetes liveness probe; returns 503 when any Kafka source is
+///                    stuck (see `source::source_health`) for longer than
+///                    `STUCK_THRESHOLD_SECS` (default 180s), after a 300s warm-up;
+///                    a consumer that exited or hit a fatal error fails it at once.
+///                    `STUCK_THRESHOLD_SECS=0` turns this off (always 200).
 /// - `GET /readyz`  — Kubernetes readiness probe (always 200)
 /// - `GET /metrics` — Prometheus text exposition format
 pub async fn start_health_server(port: u16, metrics: Arc<FlexStreamMetrics>) {
     let healthz_metrics = metrics.clone();
-    let stuck_threshold_secs: u64 = std::env::var("STUCK_THRESHOLD_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(600);
+    let stuck_threshold_secs = crate::source::source_health::stuck_threshold_secs();
+    let liveness_enabled = crate::source::source_health::liveness_enabled();
+    if !liveness_enabled {
+        tracing::warn!("STUCK_THRESHOLD_SECS=0 — a stuck Kafka source will NOT fail /healthz \
+            (no automatic restart); flexstream_source_* gauges still report");
+    }
+    let _ = metrics.startup_at.compare_exchange(
+        0,
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    );
 
     let app = Router::new()
         .route(
@@ -518,11 +583,23 @@ pub async fn start_health_server(port: u16, metrics: Arc<FlexStreamMetrics>) {
                         .unwrap_or_default()
                         .as_secs();
                     let startup = m.startup_at.load(Ordering::Relaxed);
-                    let last = m.last_consumed_at.load(Ordering::Relaxed);
-                    // Only fail liveness after warmup and once consuming has started.
-                    // This prevents false positives on slow-starting or low-traffic jobs.
-                    let warmup_elapsed = now.saturating_sub(startup);
-                    if startup > 0 && warmup_elapsed > 300 && last > 0 && now.saturating_sub(last) > stuck_threshold_secs {
+                    let stuck = m.stuck_sources(stuck_threshold_secs);
+                    // Only fail liveness after warm-up, so slow starts (partition
+                    // assignment, checkpoint restore) never trigger a restart —
+                    // except for a consumer that exited or hit a fatal error,
+                    // which can't recover by waiting.
+                    let warmed_up = now.saturating_sub(startup) > 300;
+                    if !stuck.is_empty() && !liveness_enabled {
+                        for (source, topic, reason, _) in &stuck {
+                            tracing::warn!(source = %source, topic = %topic, reason = %reason,
+                                "Kafka source stuck (liveness off, STUCK_THRESHOLD_SECS=0)");
+                        }
+                        (StatusCode::OK, "ok")
+                    } else if !stuck.is_empty() && (warmed_up || stuck.iter().any(|s| s.3)) {
+                        for (source, topic, reason, _) in &stuck {
+                            tracing::error!(source = %source, topic = %topic, reason = %reason,
+                                "Liveness FAILED — Kafka source stuck");
+                        }
                         (StatusCode::SERVICE_UNAVAILABLE, "stuck")
                     } else {
                         (StatusCode::OK, "ok")
@@ -536,6 +613,8 @@ pub async fn start_health_server(port: u16, metrics: Arc<FlexStreamMetrics>) {
             get(move || {
                 let metrics = metrics.clone();
                 async move {
+                    // Refresh the per-source gauges before exposing them.
+                    let _ = metrics.stuck_sources(crate::source::source_health::stuck_threshold_secs());
                     let encoder = TextEncoder::new();
                     let metric_families = metrics.registry.gather();
                     let mut buffer = Vec::new();

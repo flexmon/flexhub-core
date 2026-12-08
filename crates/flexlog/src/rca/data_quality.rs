@@ -9,11 +9,69 @@ use tracing::{info, warn};
 use kube::{Api, Client as KubeClient};
 use kube::api::{ApiResource, DynamicObject, ListParams};
 
-use crate::config::{DataQualityConfig, DataQualityPipeline};
+use crate::config::{DataQualityConfig, DataQualityPipeline, DqSource, DqXMattersOptIn};
+
+/// Resolved credentials for the DQ-specific xMatters HTTP trigger.
+#[derive(Debug, Clone)]
+pub struct DqXMatters {
+    pub url: String,
+    pub api_key: String,
+    pub secret: String,
+    /// Agent zone (CN-1 / CN-2), included in the payload so on-call knows which cluster.
+    pub zone_id: String,
+}
+
+/// Splits a comma-separated annotation value, trimming whitespace.
+/// Empty entries are kept as "" so positional alignment is preserved.
+fn split_csv(v: &str) -> Vec<String> {
+    v.split(',').map(|s| s.trim().to_string()).collect()
+}
+
+/// Builds the per-source list from annotation values.
+///
+/// `topics` / `topic_ids` are the plural, comma-separated annotations
+/// (dq-source-topics / dq-source-topic-ids); position N maps to FlexStream
+/// source_index N (0 = primary, 1+ = union_sources order). When the plural
+/// form is absent, the singular dq-source-topic / dq-source-topic-id pair is
+/// used as source 0. An empty ID entry (or a missing one) means "no ID".
+/// Empty topic entries are dropped but still consume their index.
+fn parse_sources(
+    topics: Option<&str>,
+    topic_ids: Option<&str>,
+    topic: Option<&str>,
+    topic_id: Option<&str>,
+) -> Vec<DqSource> {
+    let non_empty = |s: &str| if s.is_empty() { None } else { Some(s.to_string()) };
+    match topics {
+        Some(names) => {
+            let ids = topic_ids.map(split_csv).unwrap_or_default();
+            split_csv(names)
+                .into_iter()
+                .enumerate()
+                .filter(|(_, name)| !name.is_empty())
+                .map(|(index, name)| DqSource {
+                    index,
+                    name,
+                    id: ids.get(index).and_then(|s| non_empty(s)),
+                })
+                .collect()
+        }
+        None => topic
+            .map(str::trim)
+            .and_then(non_empty)
+            .map(|name| vec![DqSource {
+                index: 0,
+                name,
+                id: topic_id.map(str::trim).and_then(non_empty),
+            }])
+            .unwrap_or_default(),
+    }
+}
 
 pub async fn check_all(
     config: &DataQualityConfig,
     slack_channels: &HashMap<String, String>,
+    xmatters: Option<&DqXMatters>,
     client: &KubeClient,
     cooldown: &mut HashMap<String, Instant>,
     firing_since: &mut HashMap<String, Instant>,
@@ -65,7 +123,7 @@ pub async fn check_all(
             ))
         };
 
-        check_pipeline(pipeline, config, slack_channels, cooldown, firing_since, &project_id, dashboard_url).await;
+        check_pipeline(pipeline, config, slack_channels, xmatters, cooldown, firing_since, &project_id, dashboard_url).await;
     }
 }
 
@@ -164,9 +222,26 @@ async fn discover_pipelines(client: &KubeClient, namespace: &str) -> Vec<DataQua
             .or_else(|| ann("flexstream.io/dq-output-table").map(|v| vec![v]))
             .unwrap_or_default();
 
+        // dq-source-topics (plural, positional by source_index) wins; fall back to
+        // dq-source-topic (singular) as source 0.
+        let sources = parse_sources(
+            ann("flexstream.io/dq-source-topics").as_deref(),
+            ann("flexstream.io/dq-source-topic-ids").as_deref(),
+            ann("flexstream.io/dq-source-topic").as_deref(),
+            ann("flexstream.io/dq-source-topic-id").as_deref(),
+        );
+
+        let (xmatters, unknown_checks) = DqXMattersOptIn::parse(ann("flexstream.io/dq-xmatters").as_deref());
+        if !unknown_checks.is_empty() {
+            warn!(
+                "DQ: pipeline={} dq-xmatters has unknown check(s) {:?} (ignored); valid: all, critical, {}",
+                pipeline_name, unknown_checks, DqXMattersOptIn::KNOWN_CHECKS.join(", ")
+            );
+        }
+
         pipelines.push(DataQualityPipeline {
             name: pipeline_name,
-            source_topic:                ann("flexstream.io/dq-source-topic"),
+            sources,
             output_tables,
             output_dataset:              ann("flexstream.io/dq-output-dataset"),
             consumed_gap_minutes:        ann("flexstream.io/dq-consumed-gap-minutes").and_then(|v| v.parse().ok()),
@@ -181,7 +256,6 @@ async fn discover_pipelines(client: &KubeClient, namespace: &str) -> Vec<DataQua
                 .unwrap_or_default(),
             loopback_output_topic:       ann("flexstream.io/dq-loopback-output-topic"),
             loopback_output_topic_id:    ann("flexstream.io/dq-loopback-output-topic-id"),
-            source_topic_id:             ann("flexstream.io/dq-source-topic-id"),
             skew_threshold_seconds:      ann("flexstream.io/dq-skew-threshold-seconds").and_then(|v| v.parse().ok()),
             cooldown_minutes:            ann("flexstream.io/dq-cooldown-minutes").and_then(|v| v.parse().ok()),
             lag_state_keys_max:          ann("flexstream.io/dq-lag-state-keys-max").and_then(|v| v.parse().ok()),
@@ -189,6 +263,7 @@ async fn discover_pipelines(client: &KubeClient, namespace: &str) -> Vec<DataQua
             batch_latency_p99_ms:        ann("flexstream.io/dq-batch-latency-p99-ms").and_then(|v| v.parse().ok()),
             dashboard_id:                ann("flexstream.io/dq-dashboard-id"),
             slack_channel:               ann("flexstream.io/dq-slack-channel"),
+            xmatters,
         });
     }
 
@@ -200,6 +275,7 @@ async fn check_pipeline(
     pipeline: &DataQualityPipeline,
     config: &DataQualityConfig,
     slack_channels: &HashMap<String, String>,
+    xmatters: Option<&DqXMatters>,
     cooldown: &mut HashMap<String, Instant>,
     firing_since: &mut HashMap<String, Instant>,
     project_id: &str,
@@ -209,20 +285,14 @@ async fn check_pipeline(
     let cooldown_dur = std::time::Duration::from_secs(cooldown_mins * 60);
     let now_utc = Utc::now().format("%Y-%m-%d %H:%M UTC").to_string();
 
-    // Each entry: (condition_key, promql_query, severity, bq_table)
-    // bq_table is Some only for no_bq_production conditions (used for per-table cooldown + display).
+    // Each entry: (condition_key, promql_query, severity, target)
+    // target is Some when one condition key fans out to several resources (used for
+    // per-target cooldown + display): the BQ / loopback table name for production
+    // conditions, or the source_index (as a string) for multi-source no_consumption.
     let mut conditions: Vec<(String, String, &'static str, Option<String>)> = vec![];
 
     if let Some(gap) = pipeline.consumed_gap_minutes {
-        conditions.push((
-            "no_consumption".to_string(),
-            format!(
-                "(sum(rate(flexstream_records_consumed_total{{pipeline=\"{}\"}}[{}m])) OR on() vector(0)) == 0",
-                pipeline.name, gap
-            ),
-            "CRITICAL",
-            None,
-        ));
+        conditions.extend(no_consumption_conditions(pipeline, gap));
     }
 
     if let Some(gap) = pipeline.produced_gap_minutes {
@@ -328,7 +398,8 @@ async fn check_pipeline(
     }
 
     for (condition_key, query, severity, bq_table) in &conditions {
-        // BQ conditions include the table name in the cooldown key so each table tracks independently.
+        // Fan-out conditions include their target in the cooldown key so each table /
+        // source tracks independently.
         let cooldown_key = match bq_table {
             Some(t) => format!("{}-{}-{}", pipeline.name, condition_key, t),
             None => format!("{}-{}", pipeline.name, condition_key),
@@ -354,6 +425,42 @@ async fn check_pipeline(
                 let condition_label = condition_display(condition_key, pipeline, bq_table.as_deref());
                 let source_sink = condition_source_sink(condition_key, pipeline, project_id, bq_table.as_deref());
                 let viz_query = condition_viz_query(condition_key, pipeline, bq_table.as_deref());
+                // Per-check opt-in: this check pages only if listed in dq-xmatters and the
+                // agent has DQ xMatters credentials; otherwise it is Slack-only.
+                let page_xmatters = xmatters.filter(|_| pipeline.xmatters.pages(condition_key, severity));
+                // xMatters goes first so the Slack message can show the paging outcome.
+                // None = Slack-only check; Some(true/false) = page sent / failed.
+                let xmatters_result: Option<bool> = match page_xmatters {
+                    None => None,
+                    Some(xm) => {
+                        let (link_url, _) = alert_link(dashboard_url.as_deref(), project_id, &viz_query);
+                        let payload = build_dq_xmatters_payload(
+                            &xm.zone_id,
+                            &pipeline.name,
+                            condition_key,
+                            &condition_label,
+                            severity,
+                            &now_utc,
+                            actual_value,
+                            firing_duration,
+                            source_sink.as_ref(),
+                            &link_url,
+                            &cooldown_key,
+                        );
+                        match send_dq_xmatters(xm, &payload).await {
+                            Ok(()) => {
+                                info!("DQ xMatters alert dispatched: pipeline={} condition={}", pipeline.name, condition_key);
+                                Some(true)
+                            }
+                            Err(e) => {
+                                warn!("DQ xMatters alert failed: pipeline={} condition={} err={}", pipeline.name, condition_key, e);
+                                Some(false)
+                            }
+                        }
+                    }
+                };
+                let xmatters_ok = xmatters_result == Some(true);
+
                 let blocks = build_dq_blocks(
                     &pipeline.name,
                     &condition_label,
@@ -365,6 +472,7 @@ async fn check_pipeline(
                     &viz_query,
                     dashboard_url.as_deref(),
                     source_sink,
+                    xmatters_result,
                 );
                 let webhook = pipeline.slack_channel
                     .as_deref()
@@ -378,9 +486,17 @@ async fn check_pipeline(
                     })
                     .map(String::as_str)
                     .unwrap_or(&config.slack_webhook);
-                if let Err(e) = send_dq_alert(webhook, &blocks).await {
-                    warn!("DQ Slack alert failed: pipeline={} condition={} err={}", pipeline.name, condition_key, e);
-                } else {
+                let slack_ok = match send_dq_alert(webhook, &blocks).await {
+                    Ok(()) => true,
+                    Err(e) => {
+                        warn!("DQ Slack alert failed: pipeline={} condition={} err={}", pipeline.name, condition_key, e);
+                        false
+                    }
+                };
+
+                // Start cooldown if any channel delivered, so a Slack outage doesn't
+                // re-page xMatters every check cycle (and vice versa).
+                if slack_ok || xmatters_ok {
                     cooldown.insert(cooldown_key, Instant::now());
                 }
             }
@@ -394,6 +510,53 @@ async fn check_pipeline(
                 warn!("DQ PromQL query failed (pipeline={} condition={}): {}", pipeline.name, condition_key, e);
             }
         }
+    }
+}
+
+/// Builds the no_consumption condition(s) for a pipeline.
+///
+/// Single-source pipelines (0 or 1 declared sources) keep the pipeline-wide
+/// query with no source_index filter. That keeps them compatible with
+/// FlexStream images that predate the `source_index` label: filtering on a
+/// missing label would match nothing, and `OR on() vector(0)` would turn
+/// that into a false alert.
+///
+/// Multi-source pipelines get one condition per source, filtered by
+/// source_index. Otherwise a dead union source is hidden by a live primary,
+/// because the pipeline-wide sum stays above zero. The target is the
+/// source_index as a string.
+fn no_consumption_conditions(
+    pipeline: &DataQualityPipeline,
+    gap: u64,
+) -> Vec<(String, String, &'static str, Option<String>)> {
+    if pipeline.sources.len() <= 1 {
+        return vec![(
+            "no_consumption".to_string(),
+            format!(
+                "(sum(rate(flexstream_records_consumed_total{{pipeline=\"{}\"}}[{}m])) OR on() vector(0)) == 0",
+                pipeline.name, gap
+            ),
+            "CRITICAL",
+            None,
+        )];
+    }
+    pipeline.sources.iter().map(|src| (
+        "no_consumption".to_string(),
+        format!(
+            "(sum(rate(flexstream_records_consumed_total{{pipeline=\"{}\",source_index=\"{}\"}}[{}m])) OR on() vector(0)) == 0",
+            pipeline.name, src.index, gap
+        ),
+        "CRITICAL",
+        Some(src.index.to_string()),
+    )).collect()
+}
+
+/// Resolves a no_consumption target (source_index string) back to its source.
+/// With no target (single-source pipeline), returns the first declared source.
+fn consumption_source<'a>(pipeline: &'a DataQualityPipeline, target: Option<&str>) -> Option<&'a DqSource> {
+    match target {
+        Some(t) => pipeline.sources.iter().find(|s| s.index.to_string() == t),
+        None => pipeline.sources.first(),
     }
 }
 
@@ -423,10 +586,10 @@ async fn condition_is_firing(query: &str) -> anyhow::Result<Option<f64>> {
 fn condition_source_sink(key: &str, pipeline: &DataQualityPipeline, project_id: &str, bq_table: Option<&str>) -> Option<(&'static str, String)> {
     match key {
         "no_consumption" => {
-            let name = pipeline.source_topic.as_deref()?;
-            let display = match pipeline.source_topic_id.as_deref() {
-                Some(id) => format!("{} ({})", name, id),
-                None => name.to_string(),
+            let src = consumption_source(pipeline, bq_table)?;
+            let display = match src.id.as_deref() {
+                Some(id) => format!("{} ({})", src.name, id),
+                None => src.name.clone(),
             };
             Some(("Source (Kafka)", display))
         }
@@ -465,10 +628,16 @@ fn condition_source_sink(key: &str, pipeline: &DataQualityPipeline, project_id: 
 
 fn condition_viz_query(key: &str, pipeline: &DataQualityPipeline, bq_table: Option<&str>) -> String {
     match key {
-        "no_consumption" => format!(
-            "rate(flexstream_records_consumed_total{{pipeline=\"{}\"}}[5m])",
-            pipeline.name
-        ),
+        "no_consumption" => match bq_table {
+            Some(idx) => format!(
+                "rate(flexstream_records_consumed_total{{pipeline=\"{}\",source_index=\"{}\"}}[5m])",
+                pipeline.name, idx
+            ),
+            None => format!(
+                "rate(flexstream_records_consumed_total{{pipeline=\"{}\"}}[5m])",
+                pipeline.name
+            ),
+        },
         "no_bq_production" => format!(
             "rate(flexstream_records_produced_total{{pipeline=\"{}\",table=\"{}\"}}[5m])",
             pipeline.name,
@@ -516,7 +685,20 @@ fn condition_viz_query(key: &str, pipeline: &DataQualityPipeline, bq_table: Opti
 
 fn condition_display(key: &str, pipeline: &DataQualityPipeline, bq_table: Option<&str>) -> String {
     match key {
-        "no_consumption"   => format!("No Kafka consumption in last {}m", pipeline.consumed_gap_minutes.unwrap_or(0)),
+        "no_consumption" => {
+            let gap = pipeline.consumed_gap_minutes.unwrap_or(0);
+            // Multi-source pipelines: name the dead source so it's clear which one stalled.
+            match (bq_table, consumption_source(pipeline, bq_table)) {
+                (Some(_), Some(src)) => format!(
+                    "No Kafka consumption from source `{}` (source_index {}) in last {}m",
+                    src.name, src.index, gap
+                ),
+                (Some(idx), None) => format!(
+                    "No Kafka consumption from source_index {} in last {}m", idx, gap
+                ),
+                (None, _) => format!("No Kafka consumption in last {}m", gap),
+            }
+        }
         "no_bq_production" => {
             let gap = pipeline.produced_gap_minutes.unwrap_or(0);
             // When a pipeline has multiple BQ tables, disambiguate the table in the issue text.
@@ -574,6 +756,7 @@ fn build_dq_blocks(
     viz_query: &str,
     dashboard_url: Option<&str>,
     source_sink: Option<(&str, String)>,
+    xmatters_result: Option<bool>,
 ) -> serde_json::Value {
     let header_emoji = if severity == "CRITICAL" { "🔴" } else { "🟡" };
 
@@ -596,21 +779,14 @@ fn build_dq_blocks(
         lines.push(format!("*Firing for:* {}", format_duration(duration)));
     }
 
-    let link_url = if let Some(url) = dashboard_url {
-        url.to_string()
-    } else {
-        // Fall back to Metrics Explorer with the viz query pre-populated
-        let page_state = format!(
-            r#"{{"xyChart":{{"dataSets":[{{"timeSeriesQuery":{{"prometheusQuery":"{}"}}}}]}}}}"#,
-            viz_query.replace('\\', "\\\\").replace('"', "\\\"")
-        );
-        format!(
-            "https://console.cloud.google.com/monitoring/metrics-explorer;duration=PT1H?project={}&pageState={}",
-            project_id,
-            urlencoding::encode(&page_state)
-        )
-    };
-    let link_label = if dashboard_url.is_some() { "View Pipeline Dashboard" } else { "View in GMP Metrics Explorer" };
+    // Only shown for xMatters opted-in checks; Slack-only checks have no line.
+    match xmatters_result {
+        Some(true) => lines.push("*xMatters:* 📟 on-call paged".to_string()),
+        Some(false) => lines.push("*xMatters:* ⚠️ page FAILED — check rca-agent logs".to_string()),
+        None => {}
+    }
+
+    let (link_url, link_label) = alert_link(dashboard_url, project_id, viz_query);
 
     json!({
         "blocks": [
@@ -641,6 +817,82 @@ fn build_dq_blocks(
     })
 }
 
+/// Link shown on an alert: the pipeline dashboard if known, otherwise GMP Metrics
+/// Explorer pre-populated with the condition's viz query.
+fn alert_link(dashboard_url: Option<&str>, project_id: &str, viz_query: &str) -> (String, &'static str) {
+    if let Some(url) = dashboard_url {
+        return (url.to_string(), "View Pipeline Dashboard");
+    }
+    let page_state = format!(
+        r#"{{"xyChart":{{"dataSets":[{{"timeSeriesQuery":{{"prometheusQuery":"{}"}}}}]}}}}"#,
+        viz_query.replace('\\', "\\\\").replace('"', "\\\"")
+    );
+    (
+        format!(
+            "https://console.cloud.google.com/monitoring/metrics-explorer;duration=PT1H?project={}&pageState={}",
+            project_id,
+            urlencoding::encode(&page_state)
+        ),
+        "View in GMP Metrics Explorer",
+    )
+}
+
+/// Flat JSON payload for the DQ xMatters HTTP trigger. Every value is a string so the
+/// trigger's body-parsing script can map fields 1:1 onto `output['body.<key>']`.
+#[allow(clippy::too_many_arguments)]
+fn build_dq_xmatters_payload(
+    zone_id: &str,
+    pipeline: &str,
+    condition_key: &str,
+    issue: &str,
+    severity: &str,
+    detected_at: &str,
+    actual_value: f64,
+    firing_duration: Option<std::time::Duration>,
+    source_sink: Option<&(&str, String)>,
+    link_url: &str,
+    cooldown_key: &str,
+) -> serde_json::Value {
+    let (source, sink) = match source_sink {
+        Some((label, value)) if label.starts_with("Source") => (format!("{}: {}", label, value), String::new()),
+        Some((label, value)) => (String::new(), format!("{}: {}", label, value)),
+        None => (String::new(), String::new()),
+    };
+    json!({
+        "severity": severity.to_lowercase(),
+        "zone_id": zone_id,
+        "pipeline": pipeline,
+        "condition": condition_key,
+        "issue": issue,
+        "source": source,
+        "sink": sink,
+        "actual_value": format!("{:.4}", actual_value),
+        "firing_for": firing_duration.map(format_duration).unwrap_or_default(),
+        "detected_at": detected_at,
+        "dashboard_url": link_url,
+        // Stable per pipeline+condition+target so xMatters can dedupe repeat notifications.
+        "correlation_id": format!("flexlog-dq-{}-{}", zone_id, cooldown_key),
+    })
+}
+
+async fn send_dq_xmatters(xm: &DqXMatters, payload: &serde_json::Value) -> Result<(), String> {
+    let resp = reqwest::Client::new()
+        .post(&xm.url)
+        .basic_auth(&xm.api_key, Some(&xm.secret))
+        .json(payload)
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| format!("HTTP request failed: {}", e))?;
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        Err(format!("HTTP {} — {}", status, text))
+    }
+}
+
 async fn send_dq_alert(webhook: &str, blocks: &serde_json::Value) -> Result<(), String> {
     let client = reqwest::Client::new();
     let resp = client
@@ -657,5 +909,163 @@ async fn send_dq_alert(webhook: &str, blocks: &serde_json::Value) -> Result<(), 
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         Err(format!("HTTP {} — {}", status, text))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pipeline_with(sources: Vec<DqSource>) -> DataQualityPipeline {
+        DataQualityPipeline {
+            name: "p".to_string(),
+            sources,
+            output_tables: vec![],
+            output_dataset: None,
+            consumed_gap_minutes: Some(10),
+            produced_gap_minutes: None,
+            gcs_produced_gap_minutes: None,
+            gcs_output_table: None,
+            gcs_output_path: None,
+            loopback_produced_gap_minutes: None,
+            loopback_output_tables: vec![],
+            loopback_output_topic: None,
+            loopback_output_topic_id: None,
+            skew_threshold_seconds: None,
+            cooldown_minutes: None,
+            lag_state_keys_max: None,
+            lag_eviction_rate_per_min: None,
+            batch_latency_p99_ms: None,
+            dashboard_id: None,
+            slack_channel: None,
+            xmatters: DqXMattersOptIn::None,
+        }
+    }
+
+    #[test]
+    fn xmatters_opt_in_parse_and_pages() {
+        let parse = DqXMattersOptIn::parse;
+
+        for off in [None, Some(""), Some("false"), Some("NONE")] {
+            let (o, u) = parse(off);
+            assert_eq!(o, DqXMattersOptIn::None);
+            assert!(u.is_empty());
+            assert!(!o.pages("no_consumption", "CRITICAL"));
+        }
+
+        let (all, _) = parse(Some("all"));
+        assert!(all.pages("skew_high", "WARNING"));
+
+        let (crit, _) = parse(Some(" Critical "));
+        assert!(crit.pages("no_bq_production", "CRITICAL"));
+        assert!(!crit.pages("skew_high", "WARNING"));
+
+        // Explicit list: listed checks page regardless of severity; others are Slack-only.
+        let (list, unknown) = parse(Some("no_consumption, skew_high,bogus_check,"));
+        assert_eq!(list, DqXMattersOptIn::Checks(vec!["no_consumption".into(), "skew_high".into()]));
+        assert_eq!(unknown, vec!["bogus_check".to_string()]);
+        assert!(list.pages("no_consumption", "CRITICAL"));
+        assert!(list.pages("skew_high", "WARNING"));
+        assert!(!list.pages("no_bq_production", "CRITICAL"));
+
+        // Only unknown names → treated as not opted in.
+        let (none, unknown) = parse(Some("typo"));
+        assert_eq!(none, DqXMattersOptIn::None);
+        assert_eq!(unknown, vec!["typo".to_string()]);
+    }
+
+    #[test]
+    fn slack_blocks_show_xmatters_status_only_when_opted_in() {
+        let text = |r| {
+            build_dq_blocks("p", "issue", "CRITICAL", "t", None, None, "proj", "q", Some("https://d"), None, r)
+                ["blocks"][1]["text"]["text"].as_str().unwrap().to_string()
+        };
+        assert!(!text(None).contains("xMatters"));
+        assert!(text(Some(true)).contains("on-call paged"));
+        assert!(text(Some(false)).contains("page FAILED"));
+    }
+
+    #[test]
+    fn xmatters_payload_splits_source_and_sink() {
+        let src_pair = ("Source (Kafka)", "smac.stats (abc)".to_string());
+        let p = build_dq_xmatters_payload(
+            "CN-2", "pipe", "no_consumption", "No Kafka consumption in last 10m", "CRITICAL",
+            "2026-11-10 12:00 UTC", 0.0, Some(std::time::Duration::from_secs(600)),
+            Some(&src_pair), "https://dash", "pipe-no_consumption",
+        );
+        assert_eq!(p["severity"], "critical");
+        assert_eq!(p["zone_id"], "CN-2");
+        assert_eq!(p["source"], "Source (Kafka): smac.stats (abc)");
+        assert_eq!(p["sink"], "");
+        assert_eq!(p["actual_value"], "0.0000");
+        assert_eq!(p["correlation_id"], "flexlog-dq-CN-2-pipe-no_consumption");
+        assert!(p.as_object().unwrap().values().all(|v| v.is_string()));
+
+        let sink_pair = ("Sink (BQ)", "proj.ds.tbl".to_string());
+        let p = build_dq_xmatters_payload(
+            "CN-1", "pipe", "no_bq_production", "x", "CRITICAL", "t", 0.0, None,
+            Some(&sink_pair), "u", "k",
+        );
+        assert_eq!(p["source"], "");
+        assert_eq!(p["sink"], "Sink (BQ): proj.ds.tbl");
+        assert_eq!(p["firing_for"], "");
+    }
+
+    fn src(index: usize, name: &str, id: Option<&str>) -> DqSource {
+        DqSource { index, name: name.to_string(), id: id.map(str::to_string) }
+    }
+
+    #[test]
+    fn parse_sources_singular_backward_compat() {
+        assert_eq!(
+            parse_sources(None, None, Some("smac.stats.ut"), Some("abc")),
+            vec![src(0, "smac.stats.ut", Some("abc"))]
+        );
+        assert_eq!(parse_sources(None, None, None, Some("abc")), vec![]);
+        assert_eq!(parse_sources(None, None, Some("  "), None), vec![]);
+    }
+
+    #[test]
+    fn parse_sources_plural_wins_and_is_positional() {
+        let got = parse_sources(
+            Some("sched, dec ,"),
+            Some("id0,,id2"),
+            Some("ignored"),
+            Some("ignored-id"),
+        );
+        assert_eq!(got, vec![src(0, "sched", Some("id0")), src(1, "dec", None)]);
+    }
+
+    #[test]
+    fn parse_sources_empty_slot_keeps_index() {
+        // Skipping a source must not shift later indices.
+        let got = parse_sources(Some("a,,c"), Some("x"), None, None);
+        assert_eq!(got, vec![src(0, "a", Some("x")), src(2, "c", None)]);
+    }
+
+    #[test]
+    fn single_source_keeps_pipeline_wide_query() {
+        for sources in [vec![], vec![src(0, "a", None)]] {
+            let conds = no_consumption_conditions(&pipeline_with(sources), 10);
+            assert_eq!(conds.len(), 1);
+            assert!(!conds[0].1.contains("source_index"), "{}", conds[0].1);
+            assert_eq!(conds[0].3, None);
+        }
+    }
+
+    #[test]
+    fn multi_source_fans_out_per_source_index() {
+        let p = pipeline_with(vec![src(0, "sched", None), src(1, "dec", Some("id1"))]);
+        let conds = no_consumption_conditions(&p, 10);
+        assert_eq!(conds.len(), 2);
+        assert!(conds[1].1.contains("source_index=\"1\""), "{}", conds[1].1);
+        assert_eq!(conds[1].3.as_deref(), Some("1"));
+
+        assert_eq!(
+            condition_source_sink("no_consumption", &p, "", Some("1")),
+            Some(("Source (Kafka)", "dec (id1)".to_string()))
+        );
+        assert!(condition_display("no_consumption", &p, Some("1")).contains("`dec`"));
+        assert!(condition_viz_query("no_consumption", &p, Some("1")).contains("source_index=\"1\""));
     }
 }

@@ -15,6 +15,10 @@ pub struct SourceBatch {
     /// all have a partition 0, so checkpoint offsets are keyed by
     /// (topic, partition), never by partition alone.
     pub topic: Arc<str>,
+    /// Index of the source that produced this batch (0 = primary, 1+ = union
+    /// sources, in `union_sources` order). Exported as the `source_index` label
+    /// on `flexstream_records_consumed_total` so DQ can alert per source.
+    pub source_index: usize,
 }
 
 #[async_trait]

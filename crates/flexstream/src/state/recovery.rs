@@ -19,7 +19,7 @@ use crate::engine::aggregator::{
 };
 use crate::engine::window::{SharedWindowStore, WindowKey};
 use crate::sink::gcs_writer::GcsWriter;
-use crate::state::checkpoint::{CheckpointMeta, EmittedWindow, LatestPointer, TopicOffset};
+use crate::state::checkpoint::{CheckpointMeta, EmittedWindow, LatestPointer, TopicOffset, WindowGroupExtras};
 use crate::transform::lag::LagEntry;
 
 /// Result of a successful checkpoint recovery.
@@ -46,12 +46,21 @@ pub struct RecoveredState {
     /// Min event-time watermark (epoch seconds) across all partitions at checkpoint time.
     /// None for legacy checkpoints → treated as stale (seek to End).
     pub event_time_watermark: Option<i64>,
+    /// Per-source watermarks `(topic, partition, epoch)` (CPENG-1372); empty
+    /// for checkpoints written before the field existed.
+    pub kafka_topic_watermarks: Vec<TopicOffset>,
     /// GCS path to the window MFB shard (Tier 2 only). Used for deferred window restoration
     /// after build_executor has created the SharedWindowStore.
     pub window_state_path: Option<String>,
     /// GCS path to the emitted-key list (key_watermark jobs only). Restored
     /// right after the window state.
     pub emitted_state_path: Option<String>,
+    /// GCS path to the shared slot/direct state snapshot (pipelines with slot or
+    /// direct state stages only). Restored right after build_executor.
+    pub shared_state_path: Option<String>,
+    /// GCS path to the window-group state the window MFB can't hold (text
+    /// Last/First, Mid, COUNT DISTINCT). Applied right after the window state.
+    pub window_extras_path: Option<String>,
 }
 
 /// Attempt to recover state from a GCS checkpoint.
@@ -179,8 +188,11 @@ pub async fn try_recover(
         shutdown_trigger: meta.shutdown_trigger,
         checkpoint_timestamp,
         event_time_watermark: meta.event_time_watermark,
+        kafka_topic_watermarks: meta.kafka_topic_watermarks,
         window_state_path: meta.window_state_path,
         emitted_state_path: meta.emitted_state_path,
+        shared_state_path: meta.shared_state_path,
+        window_extras_path: meta.window_extras_path,
     }))
 }
 
@@ -272,11 +284,9 @@ fn restore_window_state_from_mfb(
                 has_first: acc_cols[base + 6].value(row) > 0.5,
                 weighted_sum: acc_cols[base + 7].value(row),
                 weight_sum: acc_cols[base + 8].value(row),
-                // Mid + CountDistinct state is NOT persisted in the checkpoint
-                // (they'd need per-group event_ts / string sets). Recovered
-                // accumulators effectively lose in-flight Mid/CountDistinct
-                // progress, matching the pre-restore behavior for those two
-                // functions. Same-window replay will re-populate them.
+                // Mid, COUNT DISTINCT and text Last/First state is not in the
+                // MFB; it comes from the window-extras sidecar, applied right
+                // after this (restore_window_extras, CPENG-1281).
                 mid: 0.0,
                 best_mid_distance: i64::MAX,
                 distinct_values: None,
@@ -324,6 +334,70 @@ pub async fn restore_emitted_state(
     Ok(count)
 }
 
+/// Load the shared slot/direct state snapshot into the freshly built maps, skipping
+/// entries already older than `ttl_secs` (0 = keep all). Without this, every restart
+/// empties the maps and state-enriched fields stay NULL until each key reports again.
+pub async fn restore_shared_state(
+    gcs_writer: &GcsWriter,
+    shared_state_path: &str,
+    slot: &crate::state::shared_state::SlotMap,
+    direct: &crate::state::shared_state::DirectMap,
+    ttl_secs: u64,
+) -> Result<(usize, usize)> {
+    let bytes = gcs_writer.read_bytes(shared_state_path).await
+        .context("Failed to read shared state from GCS")?;
+    let snapshot: crate::state::shared_state::SharedStateSnapshot = serde_json::from_slice(&bytes)
+        .context("Failed to parse shared state")?;
+    let (n_slot, n_direct) = snapshot.restore_into(slot, direct, ttl_secs);
+    info!(slot_keys = n_slot, direct_keys = n_direct, bytes = bytes.len(), "Shared state restored from checkpoint");
+    Ok((n_slot, n_direct))
+}
+
+/// Put back the window-group state the MFB can't hold — text Last/First values
+/// (e.g. source_type), Mid and COUNT DISTINCT sets — into the groups restored by
+/// `restore_window_state`. Without it, rows from restored windows had those
+/// columns NULL / reset after every restart (CPENG-1281).
+pub async fn restore_window_extras(
+    gcs_writer: &GcsWriter,
+    window_extras_path: &str,
+    store: &Arc<SharedWindowStore>,
+) -> Result<usize> {
+    let bytes = gcs_writer.read_bytes(window_extras_path).await
+        .context("Failed to read window extras from GCS")?;
+    let count = restore_window_extras_from_json(&bytes, store)?;
+    info!(groups = count, bytes = bytes.len(), "Window extras restored from checkpoint (text Last/First, Mid, COUNT DISTINCT)");
+    Ok(count)
+}
+
+fn restore_window_extras_from_json(bytes: &[u8], store: &SharedWindowStore) -> Result<usize> {
+    let groups: Vec<WindowGroupExtras> = serde_json::from_slice(bytes)
+        .context("Failed to parse window extras")?;
+    let mut restored = 0usize;
+    for g in groups {
+        let Some(window) = store.get_or_create_window(WindowKey::new(g.start, g.end)) else { continue };
+        let Some(mut acc) = window.groups.get_mut(&GroupKey::from_compact(g.key)) else { continue };
+        for a in g.aggs {
+            if a.i >= acc.columns.len() {
+                continue;
+            }
+            if let Some(s) = a.s {
+                if a.i < acc.string_columns.len() {
+                    acc.string_columns[a.i] = Some(s);
+                }
+            }
+            if let Some((mid, dist)) = a.mid {
+                acc.columns[a.i].mid = mid;
+                acc.columns[a.i].best_mid_distance = dist;
+            }
+            if let Some(values) = a.distinct {
+                acc.columns[a.i].distinct_values = Some(Box::new(values.into_iter().collect()));
+            }
+        }
+        restored += 1;
+    }
+    Ok(restored)
+}
+
 fn restore_emitted_from_json(bytes: &[u8], store: &SharedWindowStore) -> Result<usize> {
     let windows: Vec<EmittedWindow> = serde_json::from_slice(bytes)
         .context("Failed to parse emitted keys")?;
@@ -358,6 +432,17 @@ pub fn normalize_watermark_to_secs(watermark: i64) -> i64 {
         watermark / 1000
     } else {
         watermark
+    }
+}
+
+/// Normalise an epoch to milliseconds. Counterpart of [`normalize_watermark_to_secs`]
+/// using the same 1e12 threshold: Kafka sources set the batch epoch in milliseconds,
+/// other sources in seconds.
+pub fn normalize_epoch_to_ms(epoch: i64) -> i64 {
+    if epoch > 1_000_000_000_000 {
+        epoch
+    } else {
+        epoch.saturating_mul(1000)
     }
 }
 
@@ -411,6 +496,135 @@ pub fn offsets_by_topic(
         }
     }
     out
+}
+
+/// Per-source restart staleness (CPENG-1372).
+///
+/// For each latest-offset source `(topic, max_replay_seconds)`, drop the
+/// checkpoint offset of every partition whose own watermark is older than that
+/// source's `max_replay_seconds`, so its consumer seeks to End
+/// (`seek_to_offsets` seeks partitions missing from the list to End; a topic
+/// with no partitions left is removed and falls back to its startup_mode).
+/// Fresh partitions, and all partitions of earliest-offset sources, keep their
+/// offsets. A partition with an offset but no watermark counts as stale.
+///
+/// Without this, recovery used one job-wide watermark, and on 2026-11-23 a
+/// source stalled for 25.6 h replayed its whole backlog into windows already
+/// written because the job's other sources were fresh.
+///
+/// Returns the dropped `(topic, partition, lag_secs)`.
+pub fn drop_stale_partitions(
+    by_topic: &mut HashMap<String, Vec<(i32, i64)>>,
+    topic_watermarks: &[TopicOffset],
+    latest_sources: &[(&str, u64)],
+    now_secs: i64,
+) -> Vec<(String, i32, u64)> {
+    let watermarks: HashMap<(&str, i32), i64> = topic_watermarks
+        .iter()
+        .map(|(t, p, w)| ((t.as_str(), *p), *w))
+        .collect();
+    let mut dropped = Vec::new();
+    for &(topic, max_replay_seconds) in latest_sources {
+        let Some(offsets) = by_topic.get_mut(topic) else { continue };
+        offsets.retain(|&(partition, _)| {
+            let lag = match watermarks.get(&(topic, partition)) {
+                Some(&wm) => (now_secs - normalize_watermark_to_secs(wm)).max(0) as u64,
+                None => u64::MAX,
+            };
+            if lag > max_replay_seconds {
+                dropped.push((topic.to_string(), partition, lag));
+                false
+            } else {
+                true
+            }
+        });
+        if offsets.is_empty() {
+            by_topic.remove(topic);
+        }
+    }
+    dropped
+}
+
+#[cfg(test)]
+mod drop_stale_partitions_tests {
+    use super::drop_stale_partitions;
+    use std::collections::HashMap;
+
+    const NOW: i64 = 1_795_000_000;
+
+    fn offsets(entries: &[(&str, i32, i64)]) -> HashMap<String, Vec<(i32, i64)>> {
+        let mut m: HashMap<String, Vec<(i32, i64)>> = HashMap::new();
+        for (t, p, o) in entries {
+            m.entry(t.to_string()).or_default().push((*p, *o));
+        }
+        m
+    }
+
+    fn wm(t: &str, p: i32, w: i64) -> (String, i32, i64) { (t.to_string(), p, w) }
+
+    #[test]
+    fn one_stalled_source_among_fresh_ones_seeks_to_end_alone() {
+        // The 2026-11-23 case: one source of a union job stalled 25.6 h, the others fresh.
+        let mut by_topic = offsets(&[("fresh_a", 0, 10), ("stalled", 0, 20), ("fresh_b", 0, 30)]);
+        let wms = [wm("fresh_a", 0, NOW - 30), wm("stalled", 0, NOW - 92_160), wm("fresh_b", 0, NOW - 45)];
+        let dropped = drop_stale_partitions(
+            &mut by_topic, &wms, &[("fresh_a", 300), ("stalled", 300), ("fresh_b", 300)], NOW);
+        assert_eq!(dropped, vec![("stalled".to_string(), 0, 92_160)]);
+        assert!(!by_topic.contains_key("stalled"));
+        assert_eq!(by_topic["fresh_a"], vec![(0, 10)]);
+        assert_eq!(by_topic["fresh_b"], vec![(0, 30)]);
+    }
+
+    #[test]
+    fn all_fresh_keeps_everything() {
+        let mut by_topic = offsets(&[("a", 0, 1), ("a", 1, 2), ("b", 0, 3)]);
+        let wms = [wm("a", 0, NOW - 10), wm("a", 1, NOW - 299), wm("b", 0, NOW)];
+        assert!(drop_stale_partitions(&mut by_topic, &wms, &[("a", 300), ("b", 300)], NOW).is_empty());
+        assert_eq!(by_topic["a"].len(), 2);
+    }
+
+    #[test]
+    fn only_the_stale_partition_of_a_topic_is_dropped() {
+        let mut by_topic = offsets(&[("a", 0, 1), ("a", 1, 2)]);
+        let wms = [wm("a", 0, NOW - 10), wm("a", 1, NOW - 600)];
+        let dropped = drop_stale_partitions(&mut by_topic, &wms, &[("a", 300)], NOW);
+        assert_eq!(dropped, vec![("a".to_string(), 1, 600)]);
+        assert_eq!(by_topic["a"], vec![(0, 1)]);
+    }
+
+    #[test]
+    fn earliest_offset_sources_are_never_dropped() {
+        // "b" is not in latest_sources (earliest-offset): completeness first.
+        let mut by_topic = offsets(&[("a", 0, 1), ("b", 0, 2)]);
+        let wms = [wm("a", 0, NOW - 10), wm("b", 0, NOW - 86_400)];
+        assert!(drop_stale_partitions(&mut by_topic, &wms, &[("a", 300)], NOW).is_empty());
+        assert_eq!(by_topic["b"], vec![(0, 2)]);
+    }
+
+    #[test]
+    fn per_source_max_replay_is_used() {
+        let mut by_topic = offsets(&[("a", 0, 1), ("b", 0, 2)]);
+        let wms = [wm("a", 0, NOW - 900), wm("b", 0, NOW - 900)];
+        let dropped = drop_stale_partitions(&mut by_topic, &wms, &[("a", 3_600), ("b", 300)], NOW);
+        assert_eq!(dropped, vec![("b".to_string(), 0, 900)]);
+        assert!(by_topic.contains_key("a"));
+    }
+
+    #[test]
+    fn millisecond_watermarks_are_normalised() {
+        let mut by_topic = offsets(&[("a", 0, 1), ("b", 0, 2)]);
+        let wms = [wm("a", 0, (NOW - 10) * 1000), wm("b", 0, (NOW - 1_000) * 1000)];
+        let dropped = drop_stale_partitions(&mut by_topic, &wms, &[("a", 300), ("b", 300)], NOW);
+        assert_eq!(dropped, vec![("b".to_string(), 0, 1_000)]);
+    }
+
+    #[test]
+    fn partition_without_watermark_is_stale() {
+        let mut by_topic = offsets(&[("a", 0, 1)]);
+        let dropped = drop_stale_partitions(&mut by_topic, &[], &[("a", 300)], NOW);
+        assert_eq!(dropped, vec![("a".to_string(), 0, u64::MAX)]);
+        assert!(by_topic.is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -550,6 +764,44 @@ mod restart_merge_tests {
         assert!(b.key().compact_str().starts_with('B'));
         assert_eq!(b.value().columns[0].sum, 30.0, "restored 10 + new 20");
         assert_eq!(state.late_drops.load(Ordering::Relaxed), 1);
+    }
+
+    /// Text Last/First, Mid and COUNT DISTINCT state survives a restart through
+    /// the window-extras sidecar; without it they came back NULL / empty
+    /// (CPENG-1281: NULL source_type on every restart).
+    #[test]
+    fn window_extras_round_trip() {
+        use crate::state::checkpoint::collect_window_extras;
+        let before = SharedWindowStore::new(90, 3, 2, 300);
+        let w = before.get_or_create_window(WindowKey::new(0, 60)).unwrap();
+        let mut acc = GroupAccumulator::new(2);
+        acc.record_count = 3;
+        acc.columns[0].sum = 42.0;
+        acc.string_columns[0] = Some("smac".to_string());
+        acc.columns[1].mid = 12.5;
+        acc.columns[1].best_mid_distance = 7;
+        acc.columns[1].distinct_values = Some(Box::new(["a".to_string(), "b".to_string()].into_iter().collect()));
+        w.groups.insert(GroupKey::from_compact("T1".to_string()), acc);
+        // A group with nothing the MFB can't hold is not written to the sidecar.
+        w.groups.insert(GroupKey::from_compact("T2".to_string()), GroupAccumulator::new(2));
+
+        let windows = before.snapshot_windows();
+        let mfb = serialize_window_state_to_mfb(&windows, 1).unwrap();
+        let extras = collect_window_extras(&windows);
+        assert_eq!(extras.len(), 1, "only T1 has extra state");
+        let json = serde_json::to_vec(&extras).unwrap();
+
+        let after = SharedWindowStore::new(90, 3, 2, 300);
+        assert_eq!(restore_window_state_from_mfb(&mfb, &after).unwrap(), 2);
+        assert_eq!(restore_window_extras_from_json(&json, &after).unwrap(), 1);
+
+        let windows = after.snapshot_windows();
+        let g = windows[0].1.groups.get(&GroupKey::from_compact("T1".to_string())).unwrap();
+        assert_eq!(g.columns[0].sum, 42.0, "numeric state from the MFB");
+        assert_eq!(g.string_columns[0].as_deref(), Some("smac"), "text Last/First restored");
+        assert_eq!(g.columns[1].mid, 12.5, "Mid restored");
+        assert_eq!(g.columns[1].best_mid_distance, 7);
+        assert_eq!(g.columns[1].distinct_values.as_ref().map(|d| d.len()), Some(2), "COUNT DISTINCT set restored");
     }
 
     fn batch_null_ndr(keys: &[&str], octets: &[i64]) -> RecordBatch {

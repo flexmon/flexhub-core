@@ -2,6 +2,7 @@
 name = "flexlog"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "FlexLog — AI-native log collection agent with embedded FlexStream stages"
 authors = ["Flex Ecosystem Contributors"]
 autobins = false

@@ -590,8 +590,13 @@ impl RcaConfig {
 #[derive(Debug, Clone)]
 pub struct DataQualityPipeline {
     pub name: String,
-    /// Human-readable source topic name shown in no_consumption alerts.
-    pub source_topic: Option<String>,
+    /// Kafka sources for no_consumption checks, in FlexStream source_index order
+    /// (0 = primary, 1+ = union_sources). Parsed from dq-source-topics /
+    /// dq-source-topic-ids (comma-separated, positional) or the singular
+    /// dq-source-topic / dq-source-topic-id annotations (backward-compat).
+    /// With 0 or 1 entries a single pipeline-wide no_consumption check runs;
+    /// with 2+ entries one check runs per source, filtered by source_index.
+    pub sources: Vec<DqSource>,
     /// BQ table names for no_bq_production checks (one alert fired per table).
     /// Parsed from dq-output-tables annotation (comma-separated, new) or
     /// dq-output-table annotation (single value, backward-compat).
@@ -619,8 +624,6 @@ pub struct DataQualityPipeline {
     pub loopback_output_tables: Vec<String>,
     /// Kafka topic name shown in no_loopback_production Slack alert (replaces opaque table key).
     pub loopback_output_topic: Option<String>,
-    /// Optional Kafka topic ID shown alongside source_topic name in no_consumption alerts.
-    pub source_topic_id: Option<String>,
     /// Optional Kafka topic ID shown alongside loopback_output_topic in no_loopback_production alerts.
     pub loopback_output_topic_id: Option<String>,
     /// Enables skew_high alert (threshold in seconds).
@@ -638,6 +641,79 @@ pub struct DataQualityPipeline {
     /// Named Slack channel for this pipeline's DQ alerts. Resolved against the
     /// `slack_channels` map in DataQualityConfig; falls back to the global webhook if absent.
     pub slack_channel: Option<String>,
+    /// Which DQ checks of this pipeline also page xMatters (Slack always fires).
+    /// Parsed from `flexstream.io/dq-xmatters`. Only takes effect when
+    /// DataQualityConfig.xmatters_secret_env resolves.
+    pub xmatters: DqXMattersOptIn,
+}
+
+/// Per-check xMatters opt-in, parsed from the `flexstream.io/dq-xmatters` annotation:
+/// - absent / "" / "false" / "none" → `None`: every check is Slack-only.
+/// - "all" → every enabled check pages.
+/// - "critical" → only CRITICAL-severity checks page.
+/// - "no_consumption,no_bq_production" → only the listed checks page (any severity).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum DqXMattersOptIn {
+    #[default]
+    None,
+    All,
+    Critical,
+    Checks(Vec<String>),
+}
+
+impl DqXMattersOptIn {
+    /// All DQ check keys, used to validate the annotation.
+    pub const KNOWN_CHECKS: &'static [&'static str] = &[
+        "no_consumption",
+        "no_bq_production",
+        "no_gcs_production",
+        "no_loopback_production",
+        "skew_high",
+        "lag_state_keys_high",
+        "lag_eviction_rate_high",
+        "batch_latency_high",
+    ];
+
+    /// Parses the annotation value. Returns the opt-in plus any unrecognised check
+    /// names (dropped from the list) so the caller can warn.
+    pub fn parse(value: Option<&str>) -> (Self, Vec<String>) {
+        let Some(v) = value.map(str::trim) else { return (Self::None, vec![]) };
+        match v.to_ascii_lowercase().as_str() {
+            "" | "false" | "none" => return (Self::None, vec![]),
+            "all" => return (Self::All, vec![]),
+            "critical" => return (Self::Critical, vec![]),
+            _ => {}
+        }
+        let (known, unknown): (Vec<String>, Vec<String>) = v
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .partition(|s| Self::KNOWN_CHECKS.contains(&s.as_str()));
+        let opt_in = if known.is_empty() { Self::None } else { Self::Checks(known) };
+        (opt_in, unknown)
+    }
+
+    /// Whether a firing check with this key/severity should page xMatters.
+    pub fn pages(&self, check: &str, severity: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Critical => severity == "CRITICAL",
+            Self::Checks(list) => list.iter().any(|c| c == check),
+        }
+    }
+}
+
+/// One Kafka source of a pipeline, as seen by DQ checks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DqSource {
+    /// FlexStream source_index (matches the `source_index` label on
+    /// flexstream_records_consumed_total): 0 = primary, 1+ = union sources.
+    pub index: usize,
+    /// Human-readable topic name shown in no_consumption alerts.
+    pub name: String,
+    /// Optional Kafka topic ID shown alongside the name.
+    pub id: Option<String>,
 }
 
 /// Data quality check configuration block inside RcaConfig.
@@ -655,6 +731,12 @@ pub struct DataQualityConfig {
     /// Falls back to `slack_webhook` if unset or not found in the map.
     #[serde(default, skip_serializing)]
     pub slack_default_channel: Option<String>,
+    /// Env var whose value is a GCP Secret Manager resource name for the DQ-specific
+    /// xMatters HTTP trigger. Secret JSON keys: "url", "api_key", "secret" (same shape as
+    /// RcaConfig.xmatters_secret_env, but a separate trigger). Pipelines opt in per check
+    /// via the `flexstream.io/dq-xmatters` annotation (see DqXMattersOptIn).
+    #[serde(default, skip_serializing)]
+    pub xmatters_secret_env: Option<String>,
     #[serde(default = "default_dq_check_interval")]
     pub check_interval_secs: u64,
     #[serde(default = "default_dq_cooldown")]

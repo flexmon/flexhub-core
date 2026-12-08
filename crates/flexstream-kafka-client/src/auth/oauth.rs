@@ -16,6 +16,7 @@ use rdkafka::client::{ClientContext, OAuthToken};
 use rdkafka::consumer::ConsumerContext;
 use rdkafka::producer::ProducerContext;
 use rdkafka::message::DeliveryResult;
+use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use tracing::{info, warn, error};
 
 /// A JWT token and the monotonic instant at which it expires.
@@ -98,6 +99,26 @@ impl ClientContext for OAuthContext {
             lifetime_ms,
         })
     }
+
+    /// librdkafka global errors. rdkafka's default logs every one at `error`, but a
+    /// single broker dropping its connections (a rolling broker restart, an idle
+    /// reaper) is retried by librdkafka itself and needs no action, so those log at
+    /// `warn`. Anything else — and every broker being down at once — stays `error`.
+    fn error(&self, error: KafkaError, reason: &str) {
+        if global_error_is_transient(&error) {
+            warn!(principal = %self.principal, "librdkafka (transient, retried): {error}: {reason}");
+        } else {
+            error!(principal = %self.principal, "librdkafka: {error}: {reason}");
+        }
+    }
+}
+
+/// A librdkafka global error librdkafka recovers from on its own by reconnecting.
+fn global_error_is_transient(error: &KafkaError) -> bool {
+    matches!(
+        error,
+        KafkaError::Global(RDKafkaErrorCode::BrokerTransportFailure)
+    )
 }
 
 impl ConsumerContext for OAuthContext {}
@@ -126,6 +147,19 @@ pub fn jwt_exp_remaining_secs(jwt: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broker_transport_failure_is_transient() {
+        assert!(global_error_is_transient(&KafkaError::Global(RDKafkaErrorCode::BrokerTransportFailure)));
+    }
+
+    #[test]
+    fn all_brokers_down_and_auth_errors_stay_errors() {
+        assert!(!global_error_is_transient(&KafkaError::Global(RDKafkaErrorCode::AllBrokersDown)));
+        assert!(!global_error_is_transient(&KafkaError::Global(RDKafkaErrorCode::Authentication)));
+        assert!(!global_error_is_transient(&KafkaError::Global(RDKafkaErrorCode::SaslAuthenticationFailed)));
+        assert!(!global_error_is_transient(&KafkaError::Global(RDKafkaErrorCode::Fatal)));
+    }
 
     fn make_jwt(exp_secs_from_now: i64) -> String {
         let now = std::time::SystemTime::now()

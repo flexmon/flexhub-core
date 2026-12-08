@@ -129,14 +129,19 @@ fn trim_copies_only_straddling_batches() {
 #[test]
 fn appended_rows_must_match_the_columns() {
     let mut set = ArrowSet::from_ipc(ipc(&batches(0..1, 2))).unwrap();
+    assert!(set.append_ipc(other_ipc(1)).is_err());
+    assert_eq!(set.rows(), 2);
+}
+
+/// An IPC stream of `rows` rows whose single Int64 column doesn't match `schema()`.
+fn other_ipc(rows: i64) -> Vec<u8> {
     let other = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
     let mut bytes = Vec::new();
     let mut w = StreamWriter::try_new(&mut bytes, &other).unwrap();
-    w.write(&RecordBatch::try_new(other.clone(), vec![Arc::new(Int64Array::from(vec![1]))]).unwrap()).unwrap();
+    w.write(&RecordBatch::try_new(other.clone(), vec![Arc::new(Int64Array::from_iter_values(0..rows))]).unwrap()).unwrap();
     w.finish().unwrap();
     drop(w);
-    assert!(set.append_ipc(bytes).is_err());
-    assert_eq!(set.rows(), 2);
+    bytes
 }
 
 #[tokio::test]
@@ -173,6 +178,99 @@ async fn store_counts_evicts_and_refuses_arrow_datasets() {
     assert_eq!(store.release_arrow("third").unwrap(), 0);
     assert!(store.close("kept"));
     assert_eq!(store.total_bytes(), size);
+}
+
+/// Size of one 200-row set, a store with room for two and a half, and an Arrow
+/// dataset "t" already open in it.
+fn store_with_t(retain: bool) -> (usize, FlexStore, Arc<RwLock<ArrowSet>>) {
+    let s = ipc(&batches(0..4, 50)).len();
+    let mut store = FlexStore::new(s * 2 + s / 2);
+    let t = store.open_arrow("t", ArrowSet::from_ipc(ipc(&batches(0..4, 50))).unwrap(), retain).unwrap();
+    (s, store, t)
+}
+
+#[test]
+fn failed_replace_keeps_the_old_set() {
+    let (_, mut store, t) = store_with_t(true);
+    assert!(store.open_arrow("t", ArrowSet::from_ipc(ipc(&batches(0..12, 50))).unwrap(), true).is_err());
+    assert!(Arc::ptr_eq(&store.get_arrow("t").unwrap(), &t));
+    assert_eq!(t.read().unwrap().rows(), 200);
+    assert!(!t.read().unwrap().dropped);
+}
+
+#[test]
+fn refused_replace_evicts_nothing() {
+    let (_, mut store, _) = store_with_t(true);
+    let b = store.open_arrow("b", ArrowSet::from_ipc(ipc(&batches(0..4, 50))).unwrap(), false).unwrap();
+    let evictions = store.stats()["evictions"].clone();
+    assert!(store.open_arrow("t", ArrowSet::from_ipc(ipc(&batches(0..12, 50))).unwrap(), true).is_err());
+    assert!(store.get_arrow("b").is_ok());
+    assert!(!b.read().unwrap().dropped);
+    assert_eq!(store.stats()["evictions"], evictions);
+}
+
+#[test]
+fn append_with_wrong_columns_evicts_nothing() {
+    let (s, mut store, t) = store_with_t(true);
+    let b = store.open_arrow("b", ArrowSet::from_ipc(ipc(&batches(0..4, 50))).unwrap(), false).unwrap();
+    let evictions = store.stats()["evictions"].clone();
+    let payload = other_ipc(500);
+    assert!(payload.len() > s / 2 && payload.len() <= s * 3 / 2, "payload must fit, but only by evicting");
+    assert!(store.append_arrow("t", payload).is_err());
+    assert!(!b.read().unwrap().dropped);
+    assert_eq!(store.stats()["evictions"], evictions);
+    assert_eq!(t.read().unwrap().rows(), 200);
+}
+
+#[test]
+fn malformed_append_evicts_nothing() {
+    let (s, mut store, _) = store_with_t(true);
+    let b = store.open_arrow("b", ArrowSet::from_ipc(ipc(&batches(0..4, 50))).unwrap(), false).unwrap();
+    let evictions = store.stats()["evictions"].clone();
+    // Truncated, not random bytes: arrow-ipc panics on a garbage length prefix.
+    let mut payload = ipc(&batches(0..8, 50));
+    payload.truncate(payload.len() / 2);
+    assert!(payload.len() > s / 2 && payload.len() <= s * 3 / 2, "payload must fit, but only by evicting");
+    assert!(store.append_arrow("t", payload).is_err());
+    assert!(!b.read().unwrap().dropped);
+    assert_eq!(store.stats()["evictions"], evictions);
+}
+
+#[test]
+fn replace_fits_in_the_room_the_old_set_frees() {
+    let s = ipc(&batches(0..4, 50)).len();
+    let mut store = FlexStore::new(s);
+    let old = store.open_arrow("t", ArrowSet::from_ipc(ipc(&batches(0..4, 50))).unwrap(), true).unwrap();
+    store.open_arrow("t", ArrowSet::from_ipc(ipc(&batches(4..8, 50))).unwrap(), true).unwrap();
+    assert_eq!(store.total_bytes(), s);
+    assert!(old.read().unwrap().dropped);
+}
+
+#[test]
+fn append_fills_the_budget_exactly_and_no_further() {
+    let s = ipc(&batches(0..4, 50)).len();
+    let a = ipc(&batches(4..6, 50));
+    for (budget, ok) in [(s + a.len(), true), (s + a.len() - 1, false)] {
+        let mut store = FlexStore::new(budget);
+        let t = store.open_arrow("t", ArrowSet::from_ipc(ipc(&batches(0..4, 50))).unwrap(), true).unwrap();
+        assert_eq!(store.append_arrow("t", a.clone()).is_ok(), ok, "budget {budget}");
+        assert_eq!(store.total_bytes(), if ok { budget } else { s });
+        assert_eq!(t.read().unwrap().rows(), if ok { 300 } else { 200 });
+    }
+}
+
+#[test]
+fn append_evicts_others_but_never_its_own_set() {
+    let s = ipc(&batches(0..4, 50)).len();
+    let a = ipc(&batches(4..6, 50));
+    let mut store = FlexStore::new(2 * s + a.len() - 1);
+    // "t" is opened first, so it is the least recently used.
+    let t = store.open_arrow("t", ArrowSet::from_ipc(ipc(&batches(0..4, 50))).unwrap(), false).unwrap();
+    let b = store.open_arrow("b", ArrowSet::from_ipc(ipc(&batches(0..4, 50))).unwrap(), false).unwrap();
+    store.append_arrow("t", a).unwrap();
+    assert!(!t.read().unwrap().dropped);
+    assert_eq!(t.read().unwrap().rows(), 300);
+    assert!(b.read().unwrap().dropped);
 }
 
 #[test]

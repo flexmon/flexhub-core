@@ -308,7 +308,8 @@ impl FlexEngine {
     /// FlexStore and register it as a SQL table: counted in the budget and `stats()`,
     /// evictable when unretained. The bytes become the arrays' buffer (no copy beyond
     /// the one into wasm). Replaces an Arrow dataset of that name; refuses a flex
-    /// dataset's name, or data the budget can't hold. Returns rows stored.
+    /// dataset's name, or data the budget can't hold (then the existing dataset and
+    /// the cache are left as they were). Returns rows stored.
     #[wasm_bindgen(js_name = openArrowDataset)]
     pub fn open_arrow_dataset(&mut self, name: &str, bytes: Vec<u8>, retain: Option<bool>) -> Result<u32, JsError> {
         let set = ArrowSet::from_ipc(bytes).map_err(js_err)?;
@@ -321,7 +322,8 @@ impl FlexEngine {
     }
 
     /// Append Arrow IPC bytes with the same columns to Arrow dataset `name` (e.g. a
-    /// live tick's new minutes). Queries see them at once. Returns rows added.
+    /// live tick's new minutes). Queries see them at once. Returns rows added. A payload
+    /// that doesn't decode, has other columns or can't fit is refused, evicting nothing.
     #[wasm_bindgen(js_name = appendArrow)]
     pub fn append_arrow(&mut self, name: &str, bytes: Vec<u8>) -> Result<u32, JsError> {
         Ok(self.store.append_arrow(name, bytes).map_err(js_err)? as u32)
@@ -350,7 +352,7 @@ impl FlexEngine {
 
     /// Reserve budget for a shard of `epoch_count` epochs about to be decoded by a
     /// decode worker, evicting if needed. Returns the bytes reserved, for `adoptShard`
-    /// or `endIngest`. Errors if the budget can't hold it.
+    /// or `endIngest`. Errors, evicting nothing, if the budget can't hold it.
     #[wasm_bindgen(js_name = beginIngest)]
     pub fn begin_ingest(&mut self, name: &str, epoch_count: u32) -> Result<f64, JsError> {
         let bytes = self.store.get(name).map_err(js_err)?.read().unwrap().estimate_shard_bytes(epoch_count as usize);
@@ -465,7 +467,8 @@ impl FlexEngine {
     }
 
     /// Evict unretained shards until `bytes` more fit the budget; returns whether they
-    /// do. Call before handing the store a large column: exhausting wasm memory aborts
+    /// do. Evicts nothing if they can't be made to fit, so this is not a way to flush
+    /// the cache. Call before handing the store a large column: exhausting wasm memory aborts
     /// the module, so callers should refuse to load rather than overcommit.
     #[wasm_bindgen(js_name = makeRoom)]
     pub fn make_room(&mut self, bytes: f64) -> bool {

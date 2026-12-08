@@ -2,6 +2,7 @@
 name = "flexdb"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Native Rust SQL query engine for *Flex binary formats (H3F, GFB, MFB)"
 
 [[bin]]

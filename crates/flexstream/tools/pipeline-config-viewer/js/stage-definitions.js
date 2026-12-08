@@ -358,7 +358,7 @@ const CORE_STAGES = {
   temporal_join: {
     name: 'Temporal Join',
     category: 'STATEFUL',
-    description: 'Point-in-time join with temporal lookups - joins records based on time windows, matching current record with historical data',
+    description: 'Point-in-time join - matches each row to the reference record nearest its timestamp, or the latest one at or before it (match_mode), within max_lag_secs',
     icon: '⏱️',
     fields: [
       { name: 'joins', label: 'Joins', type: FIELD_TYPES.ARRAY, required: false },
@@ -366,6 +366,13 @@ const CORE_STAGES = {
       { name: 'alias', label: 'Alias', type: FIELD_TYPES.STRING, required: false },
       { name: 'on', label: 'Join Keys', type: FIELD_TYPES.ARRAY, required: false },
       { name: 'select', label: 'Select Columns', type: FIELD_TYPES.ARRAY, required: false },
+      { name: 'left_ts_field', label: 'Left Timestamp Field', type: FIELD_TYPES.STRING, required: false },
+      { name: 'right_ts_field', label: 'Right Timestamp Field (default record_ts)', type: FIELD_TYPES.STRING, required: false },
+      { name: 'match_mode', label: 'Match Mode (nearest | at_or_before, default nearest)', type: FIELD_TYPES.STRING, required: false },
+      { name: 'max_lag_secs', label: 'Max Lag (seconds, default 300)', type: FIELD_TYPES.NUMBER, required: false },
+      { name: 'max_history_secs', label: 'Max History (seconds, default 900)', type: FIELD_TYPES.NUMBER, required: false },
+      { name: 'ttl_secs', label: 'Key TTL (seconds, default 3600)', type: FIELD_TYPES.NUMBER, required: false },
+      { name: 'prefer_match', label: 'Prefer Match ({ left, right }, nearest only)', type: FIELD_TYPES.OBJECT, required: false },
       { name: 'target_table', label: 'Target Table', type: FIELD_TYPES.STRING, required: false }
     ]
   },

@@ -60,14 +60,25 @@ impl ArrowSet {
     /// Append an IPC payload with the same columns. Returns rows added.
     pub fn append_ipc(&mut self, bytes: Vec<u8>) -> Result<usize> {
         let (schema, chunk) = decode_ipc(bytes)?;
+        self.check_columns(&schema)?;
+        Ok(self.push(chunk))
+    }
+
+    /// Error unless `schema` has the same column names and types as the set.
+    pub fn check_columns(&self, schema: &SchemaRef) -> Result<()> {
         let same = schema.fields().len() == self.schema.fields().len()
             && schema.fields().iter().zip(self.schema.fields()).all(|(a, b)| a.name() == b.name() && a.data_type() == b.data_type());
         if !same {
             bail!("appended rows have different columns ({schema:?}) from the dataset's ({:?})", self.schema);
         }
+        Ok(())
+    }
+
+    /// Add a decoded chunk whose columns were checked with `check_columns`. Returns its rows.
+    pub fn push(&mut self, chunk: ArrowChunk) -> usize {
         let rows = chunk.batches.iter().map(RecordBatch::num_rows).sum();
         self.chunks.push(chunk);
-        Ok(rows)
+        rows
     }
 
     /// Keep only rows with `from <= column < to` (compared as Float64). Batches fully

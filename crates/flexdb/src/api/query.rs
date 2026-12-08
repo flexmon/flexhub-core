@@ -711,17 +711,73 @@ struct OwnedQueryMetricsGuard {
     start: std::time::Instant,
     rows: usize,
     errored: bool,
+    /// Reached the end of the result (all batches sent, or JSON built). A guard
+    /// dropped without it means the client went away mid-stream.
+    completed: bool,
+    error: Option<String>,
+    query: QueryContext,
+}
+
+/// What the `query_complete` log line says about a query. The guard is dropped
+/// exactly once per query — on a planning error, at the end of a JSON response,
+/// or when a streamed Arrow response finishes or is abandoned — so that is
+/// where the line is written.
+struct QueryContext {
+    id: u64,
+    sql: String,
+    tables: Vec<String>,
+    user: String,
+}
+
+static NEXT_QUERY_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// SQL in a log line is collapsed to one line and capped, so a pasted
+/// multi-kilobyte query cannot flood the log.
+const LOGGED_SQL_MAX_CHARS: usize = 2000;
+
+fn truncate_sql(sql: &str, max_chars: usize) -> String {
+    let one_line = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    match one_line.char_indices().nth(max_chars) {
+        Some((cut, _)) => format!("{}…", &one_line[..cut]),
+        None => one_line,
+    }
+}
+
+fn completion_status(errored: bool, completed: bool) -> &'static str {
+    if errored {
+        "error"
+    } else if completed {
+        "ok"
+    } else {
+        "cancelled"
+    }
 }
 
 impl OwnedQueryMetricsGuard {
-    fn new(state: Arc<AppState>) -> Self {
+    fn new(state: Arc<AppState>, query: QueryContext) -> Self {
         state.metrics.queries_active.fetch_add(1, Ordering::Relaxed);
         Self {
             state,
             start: std::time::Instant::now(),
             rows: 0,
             errored: false,
+            completed: false,
+            error: None,
+            query,
         }
+    }
+
+    /// The whole result was produced. Read by `Drop` (a method rather than a
+    /// field write so the lint does not flag the write as dead: the guard is
+    /// dropped right after, and that drop is what reads it).
+    fn mark_completed(&mut self) {
+        self.completed = true;
+    }
+
+    /// Mark the query failed and keep the reason for the completion log line.
+    fn fail(&mut self, message: impl Into<String>) {
+        self.errored = true;
+        self.error = Some(message.into());
     }
 
     fn record_planning(&self, duration: std::time::Duration) {
@@ -730,10 +786,6 @@ impl OwnedQueryMetricsGuard {
 
     fn record_execution(&self, duration: std::time::Duration) {
         self.state.metrics.query_execution.observe(duration.as_secs_f64());
-    }
-
-    fn set_error(&mut self) {
-        self.errored = true;
     }
 
     fn elapsed(&self) -> std::time::Duration {
@@ -753,6 +805,22 @@ impl Drop for OwnedQueryMetricsGuard {
         } else {
             self.state.metrics.queries_total_ok.fetch_add(1, Ordering::Relaxed);
         }
+
+        // One line per finished query with everything needed to answer "which
+        // query was slow or failed": id, status, duration, rows, who, what.
+        // String fields use Debug (`?`) so they are quoted and escaped, which
+        // keeps the line parseable even when the SQL contains spaces or `=`.
+        tracing::info!(
+            query_id = self.query.id,
+            status = completion_status(self.errored, self.completed),
+            duration_ms = (duration * 1000.0 * 10.0).round() / 10.0,
+            rows = self.rows,
+            user = ?self.query.user,
+            tables = ?self.query.tables,
+            error = ?self.error.as_deref().unwrap_or(""),
+            sql = ?truncate_sql(&self.query.sql, LOGGED_SQL_MAX_CHARS),
+            "query_complete"
+        );
     }
 }
 
@@ -789,7 +857,9 @@ pub async fn handle_query(
         ("anonymous".to_string(), Vec::new())
     };
 
+    let query_id = NEXT_QUERY_ID.fetch_add(1, Ordering::Relaxed);
     tracing::info!(
+        query_id,
         query = %req.sql,
         tables = ?tables,
         user = %user,
@@ -802,6 +872,18 @@ pub async fn handle_query(
         Err(_) => {
             state.metrics.query_rejected.fetch_add(1, Ordering::Relaxed);
             tracing::warn!("Query rejected — concurrency limit reached");
+            // No guard exists yet, so write this query's completion line here.
+            tracing::info!(
+                query_id,
+                status = "rejected",
+                duration_ms = 0.0,
+                rows = 0usize,
+                user = ?user,
+                tables = ?tables,
+                error = ?"concurrency limit reached",
+                sql = ?truncate_sql(&req.sql, LOGGED_SQL_MAX_CHARS),
+                "query_complete"
+            );
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(serde_json::json!({
@@ -812,8 +894,14 @@ pub async fn handle_query(
         }
     };
 
-    // Start metrics guard (tracks active count, duration, rows via RAII)
-    let mut guard = OwnedQueryMetricsGuard::new(state.clone());
+    // Start metrics guard (tracks active count, duration, rows via RAII, and
+    // writes the query_complete line when dropped)
+    let mut guard = OwnedQueryMetricsGuard::new(state.clone(), QueryContext {
+        id: query_id,
+        sql: req.sql.clone(),
+        tables: tables.clone(),
+        user: user.clone(),
+    });
 
     // Read ctx under RwLock — hold for the duration of query execution
     let ctx = state.ctx.read().await;
@@ -826,7 +914,7 @@ pub async fn handle_query(
     let plan = match plan_result {
         Ok(p) => p,
         Err(e) => {
-            guard.set_error();
+            guard.fail(e.clone());
             drop(ctx);
             // Record failed query attribution for planning errors
             state.metrics.query_attribution.record(&tables, &user, "error");
@@ -1013,8 +1101,14 @@ async fn execute_plan(
     match req.format.as_str() {
         "arrow" => {
             let task_ctx = ctx.task_ctx();
-            let executor_stream = datafusion::physical_plan::execute_stream(plan.clone(), task_ctx)
-                .map_err(|e| format!("Query execution error: {}", e))?;
+            let executor_stream = match datafusion::physical_plan::execute_stream(plan.clone(), task_ctx) {
+                Ok(s) => s,
+                Err(e) => {
+                    let msg = format!("Query execution error: {}", e);
+                    guard.fail(msg.clone());
+                    return Err(msg);
+                }
+            };
                 
             guard.record_execution(exec_start.elapsed());
 
@@ -1031,7 +1125,13 @@ async fn execute_plan(
             let buffer = Arc::new(std::sync::Mutex::new(Vec::with_capacity(8192)));
             let shared_write = SharedWrite(buffer.clone());
             let schema = plan.schema();
-            let writer = StreamWriter::try_new(shared_write, &schema).map_err(|e| e.to_string())?;
+            let writer = match StreamWriter::try_new(shared_write, &schema) {
+                Ok(w) => w,
+                Err(e) => {
+                    guard.fail(e.to_string());
+                    return Err(e.to_string());
+                }
+            };
 
             let init_bytes = std::mem::take(&mut *buffer.lock().unwrap());
 
@@ -1062,8 +1162,7 @@ async fn execute_plan(
 
                     loop {
                         if state.finished {
-                            let elapsed = state.guard.elapsed();
-                            tracing::info!("Query streaming completed in {:.1}ms ({} rows)", elapsed.as_secs_f64() * 1000.0, state.guard.rows);
+                            state.guard.mark_completed();
                             return None;
                         }
 
@@ -1072,7 +1171,7 @@ async fn execute_plan(
                             Some(Ok(batch)) => {
                                 state.guard.rows += batch.num_rows();
                                 if let Err(e) = state.writer.write(&batch) {
-                                    state.guard.errored = true;
+                                    state.guard.fail(format!("IPC write error: {}", e));
                                     tracing::error!("IPC write error: {}", e);
                                     return Some((Err(format!("IPC write error: {}", e)), (state, None)));
                                 }
@@ -1083,21 +1182,20 @@ async fn execute_plan(
                                 // If bytes is empty (e.g., 0-row batch wrote no IPC bytes), loop again to fetch next chunk!
                             }
                             Some(Err(e)) => {
-                                state.guard.errored = true;
+                                state.guard.fail(format!("Stream error: {}", e));
                                 tracing::error!("Stream error during DataFusion execution: {}", e);
                                 return Some((Err(format!("Stream error: {}", e)), (state, None)));
                             }
                             None => {
                                 state.finished = true;
                                 if let Err(e) = state.writer.finish() {
-                                    state.guard.errored = true;
+                                    state.guard.fail(format!("IPC finish error: {}", e));
                                     tracing::error!("IPC finish error: {}", e);
                                     return Some((Err(format!("IPC finish error: {}", e)), (state, None)));
                                 }
                                 let bytes = std::mem::take(&mut *state.buffer.lock().unwrap());
                                 if bytes.is_empty() {
-                                    let elapsed = state.guard.elapsed();
-                                    tracing::info!("Query streaming completed in {:.1}ms ({} rows)", elapsed.as_secs_f64() * 1000.0, state.guard.rows);
+                                    state.guard.mark_completed();
                                     return None;
                                 } else {
                                     return Some((Ok(bytes), (state, None)));
@@ -1129,8 +1227,14 @@ async fn execute_plan(
         }
         _ => {
             let task_ctx = ctx.task_ctx();
-            let batches = datafusion::physical_plan::collect(Arc::clone(&plan), task_ctx).await
-                .map_err(|e| format!("Query execution error: {}", e))?;
+            let batches = match datafusion::physical_plan::collect(Arc::clone(&plan), task_ctx).await {
+                Ok(b) => b,
+                Err(e) => {
+                    let msg = format!("Query execution error: {}", e);
+                    guard.fail(msg.clone());
+                    return Err(msg);
+                }
+            };
 
             guard.record_execution(exec_start.elapsed());
 
@@ -1140,7 +1244,7 @@ async fn execute_plan(
             let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
             guard.rows = total_rows;
             let elapsed = guard.elapsed();
-            tracing::info!("Query completed in {:.1}ms ({} rows)", elapsed.as_secs_f64() * 1000.0, total_rows);
+            guard.mark_completed();
 
             let num_cols = batches.first().map_or(0, |b| b.num_columns());
 
@@ -1465,6 +1569,25 @@ pub async fn handle_data_proxy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A query that errored reports "error" even if it also reached the end;
+    /// one dropped before finishing (client went away) reports "cancelled".
+    #[test]
+    fn completion_status_covers_error_ok_and_cancelled() {
+        assert_eq!(completion_status(true, true), "error");
+        assert_eq!(completion_status(true, false), "error");
+        assert_eq!(completion_status(false, true), "ok");
+        assert_eq!(completion_status(false, false), "cancelled");
+    }
+
+    /// Long SQL is cut for the log line, on a character boundary.
+    #[test]
+    fn truncate_sql_keeps_short_sql_and_cuts_long_sql_safely() {
+        assert_eq!(truncate_sql("SELECT 1", 100), "SELECT 1");
+        let cut = truncate_sql(&"é".repeat(10), 5);
+        assert_eq!(cut, format!("{}…", "é".repeat(5)));
+        assert_eq!(truncate_sql("SELECT  *\n  FROM t", 100), "SELECT * FROM t");
+    }
 
     fn node(path: &str, children: Vec<CatalogTreeNode>) -> CatalogTreeNode {
         CatalogTreeNode {

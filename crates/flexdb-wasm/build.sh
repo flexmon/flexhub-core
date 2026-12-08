@@ -27,16 +27,29 @@ done
 rustup target list --installed | grep -q wasm32-unknown-unknown || rustup target add wasm32-unknown-unknown
 
 # C codecs for SHD4 need a clang that targets wasm (Apple's doesn't): Homebrew LLVM,
-# or LLVM_BIN pointing at any LLVM bin directory. Without one, the pure-Rust codecs
-# are used (correct, but much slower ZSTD decode).
+# LLVM_BIN pointing at any LLVM bin directory, or zig (mise.toml). Without one, the
+# pure-Rust codecs are used (correct, but much slower ZSTD decode).
 LLVM_BIN=${LLVM_BIN:-$( (brew --prefix llvm 2>/dev/null || true) | sed 's|$|/bin|')}
 FEATURES=()
 if [ -x "$LLVM_BIN/clang" ] && "$LLVM_BIN/clang" --target=wasm32-unknown-unknown -x c -c /dev/null -o /dev/null 2>/dev/null; then
   export CC_wasm32_unknown_unknown="$LLVM_BIN/clang" AR_wasm32_unknown_unknown="$LLVM_BIN/llvm-ar"
   FEATURES=(--features codec-c)
   echo "SHD4 codecs: C (LZ4/ZSTD via $LLVM_BIN/clang)"
+elif command -v zig >/dev/null; then
+  # cc-rs wants single executables and passes clang's triple, which zig spells
+  # wasm32-freestanding.
+  mkdir -p .tools/zig
+  cat > .tools/zig/cc <<'SH'
+#!/usr/bin/env bash
+exec zig cc "${@/#--target=wasm32-unknown-unknown/--target=wasm32-freestanding}"
+SH
+  printf '#!/bin/sh\nexec zig ar "$@"\n' > .tools/zig/ar
+  chmod +x .tools/zig/cc .tools/zig/ar
+  export CC_wasm32_unknown_unknown="$PWD/.tools/zig/cc" AR_wasm32_unknown_unknown="$PWD/.tools/zig/ar"
+  FEATURES=(--features codec-c)
+  echo "SHD4 codecs: C (LZ4/ZSTD via zig $(zig version))"
 else
-  echo "warning: no wasm-capable clang (brew install llvm, or set LLVM_BIN) — SHD4 uses pure-Rust codecs" >&2
+  echo "warning: no wasm-capable clang (brew install llvm, set LLVM_BIN, or install zig) — SHD4 uses pure-Rust codecs" >&2
 fi
 cargo build --release "${FEATURES[@]}"
 

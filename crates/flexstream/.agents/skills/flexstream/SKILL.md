@@ -345,7 +345,7 @@ One row per variant of the `StageConfig` enum in `src/engine/stage.rs`, which is
 | `map_to_array` | JSON object (Avro MAP) values → List\<Utf8\> | No | — |
 | `table_merge` | Merge several named tables into one output table (vertical relabel-and-union; does not combine columns) | No | — |
 | `table_join` | Horizontal join across named sub-tables from `json_unnest`; one row per composite key once every source has contributed; sources must be 1:1 (collapse 1:N with `array_collect` first) | Yes | — |
-| `temporal_join` | Align each main-batch row to the latest reference record within `max_lag_secs` | Yes (TemporalLookupTable) | — |
+| `temporal_join` | Point-in-time join against a Kafka reference source: each row gets the reference record nearest its timestamp (`match_mode: nearest`, default) or the latest one at or before it (`at_or_before`), within `max_lag_secs` | Yes (TemporalLookupTable) | — |
 | `linear_interpolate` | Distribute bytes/counts across time buckets | No | — |
 | `slot_window_state_update` | Mini-window aggregation with timeout, writing shared state | Yes | — |
 | `state_enrich` | Enrich records with fields from in-memory state | Yes (reads state) | — |
@@ -566,6 +566,7 @@ source:
   restart_strategy: resume       # resume = checkpoint offsets → committed offsets → latest (recommended)
                                  # latest = always seek to partition tail (real-time only, LAG inaccurate after restart)
   max_replay_seconds: 300        # Max seconds of Kafka lag to replay before skipping to latest (default: 300)
+  startup_replay_seconds: 3600   # Optional: start N seconds back (offsets_for_times) instead of the tail; overrides startup_mode
   batch_size: 2000               # Messages per batch (default: 2000)
   batch_timeout_ms: 1000         # Max wait for partial batch (default: 1000)
   # These are typically auto-tuned — only set if you need explicit control:
@@ -1128,6 +1129,36 @@ Applied AFTER window flush + post_aggregation. Supports both stream (Kafka) and 
 
 **Legacy single JOIN config**: The `join:` key (singular) is also supported for backward compatibility — it auto-wraps into `joins: [...]`. Use `joins:` for new pipelines.
 
+### temporal_join — Point-in-Time JOINs
+
+A `type: temporal_join` stage keeps a per-key, time-sorted history of a secondary `sources:` entry (matched by alias; several sources with the same alias feed one table) and LEFT-joins each main row to one history entry. The secondary consumer replays `max_history_secs` on startup.
+
+```yaml
+  - type: temporal_join
+    joins:
+      - alias: mmcms                 # sources[].alias feeding this table
+        source: mmcms
+        on: [{ left: mt_mac, right: macaddr }]
+        select: [carrier_id, latitude, longitude]
+        left_ts_field: win_end       # Int64 on the main row
+        right_ts_field: nav_ts       # Int64 on the reference record (default record_ts)
+        match_mode: at_or_before     # nearest (default) | at_or_before
+        max_lag_secs: 120            # default 300
+        max_history_secs: 900        # default 900 — per-key history kept
+        ttl_secs: 3600               # default 3600 — idle keys evicted
+        # prefer_match: { left: bsid, right: carrier_id }   # nearest only
+```
+
+| Field | Behaviour |
+|-------|-----------|
+| `match_mode: nearest` | Entry with the smallest absolute gap to the row's timestamp, before or after it. Equal gaps go to the earlier entry. |
+| `match_mode: at_or_before` | Latest entry with `ts <= row ts` (equal counts). Never uses a later entry, so a too-old earlier entry gives NULLs even when a later one is within range. With duplicate timestamps the last one ingested wins. |
+| `max_lag_secs` | Gap limit for the chosen entry; beyond it the row gets NULLs. |
+| `right_ts_field` | Must be an Int64 column of the secondary source's schema. Startup fails, naming the join, the column and the schema's columns, if it is missing or another type. Rows with a null value are not stored. |
+| `prefer_match` | When the entries just before and just after the row are both in range, the one whose `right` value equals the row's `left` value wins. Requires `match_mode: nearest`; the stage factory rejects it with `at_or_before`. |
+
+Both timestamps may be seconds or milliseconds: per batch, a first non-null value above 10,000,000,000 means milliseconds, and the batch is divided by 1000.
+
 ---
 
 ## State Tables and Bootstrap
@@ -1182,6 +1213,28 @@ stages:
     select: [region]               # must be columns of the table
 ```
 
+**Keeping a table current from an event source (union).** `direct_state_update` consumes the batches it matches and, by default, drops every other batch too, so it cannot share a chain with a stream that must keep flowing unless you say so. Match the event source by `source_index` (0 = primary source, N = `union_sources[N-1]`) and set `pass_through_unmatched: true`; the primary source then flows on to `enrich`. Without `source_index`, a stream batch matches only the legacy tags (index 2 = `rldec_ut`, 3 = `mcast`). A null in a mapped field never overwrites the stored value.
+
+To close the gap between a `state_bootstrap` snapshot and the event consumer's start, set `startup_replay_seconds` on the event source (longer than the snapshot's staleness). Replay is safe because the writes are idempotent upserts and Kafka order per key is kept; the table ends at the last event in the window.
+
+```yaml
+union_enabled: true
+union_sources: [ { ...events topic... } ]      # source_index 1
+stages:
+  - type: direct_state_update
+    state_table: modem_bsid
+    key: [modem_mac]
+    pass_through_unmatched: true
+    updates:
+      - source_tag: events                     # also the state_bootstrap role
+        source_index: 1
+        state_fields: [{ field: bsid, output: bsid }]
+  - type: enrich
+    state_table: modem_bsid
+    on: [{ left: modem_mac, right: modem_mac }]
+    select: [bsid]
+```
+
 Rules the build enforces:
 - `state_table:` must name a declared table.
 - `enrich` with `state_table:` must not also set BigQuery fields such as `project`.
@@ -1191,11 +1244,11 @@ Rules the build enforces:
 
 ### state_bootstrap — Seed State at Startup
 
-Loads snapshot tables from FlexDB before the pipeline consumes its first record.
+Loads snapshot tables from FlexDB or BigQuery before the pipeline consumes its first record.
 
 ```yaml
 state_bootstrap:
-  source: flexdb                  # only flexdb: POST /query returning an Arrow IPC stream
+  source: flexdb                  # flexdb (POST /query, Arrow IPC) or bigquery (see below)
   url: "http://flexdb:8090"
   schema: my_schema               # prepended to every table as <schema>.<table>; empty = bare names
   timeout_secs: 60                # default 60
@@ -1210,6 +1263,19 @@ state_bootstrap:
 
 Each table becomes `SELECT * FROM <schema>.<table> [WHERE <where>]`, with `{table}` in `where` expanded to the table name. Loads run in YAML order.
 
+**`source: bigquery`** takes `project` (runs the query, owns the tables) and `schema` (the dataset) instead of `url`; optional `location`. Each table becomes ``SELECT * FROM `<project>.<schema>.<table>` [WHERE <where>]``. Auth is ADC, as for `refresh:`. `where` is passed to the source verbatim, so it must be valid for that engine (BigQuery has no `VARCHAR`; use `STRING`). The REST result is read whole, so this suits dimension-sized snapshots, not multi-million-row tables. INT64, FLOAT64 and BOOL keep their types; every other column arrives as `Utf8` and a state table casts to its declared `column_types`.
+
+```yaml
+state_bootstrap:
+  source: bigquery
+  project: my-project
+  schema: my_dataset
+  loads:
+    - target_table: site_config
+      where: "available"
+      tables: [site_snapshot]
+```
+
 | Load field | Meaning |
 |---|---|
 | `target` / `target_table` | Exactly one. A stage `name()` (must match exactly one stage) or a named state table |
@@ -1218,7 +1284,7 @@ Each table becomes `SELECT * FROM <schema>.<table> [WHERE <where>]`, with `{tabl
 | `where` | SQL predicate applied to every table in the load |
 
 Failure behavior:
-- **Config mistakes fail startup:** both or neither of `target`/`target_table`, an unknown or stateless target, a bad role, an unknown or refresh-owned table, an empty `url`, no `loads`, an invalid `schema` or table name.
+- **Config mistakes fail startup:** both or neither of `target`/`target_table`, an unknown or stateless target, a bad role, an unknown or refresh-owned table, an empty `url` (flexdb) or a missing `project` / `schema` (bigquery), no `loads`, an invalid `schema` or table name.
 - **Fetch or seed failures do not:** a snapshot that cannot be fetched or seeded is logged and skipped, and the stage builds its state from the stream. An empty or down store never blocks the pipeline.
 - `run_state_bootstrap` returns one `TableOutcome` per table (rows loaded, or the error).
 
@@ -2167,7 +2233,7 @@ kubectl rollout status  deployment/flexstream-hive-mind-correlator -n "$NS" --ti
 > [!WARNING]
 > **Exactly one correlator may run against a given consumer group.** Start a
 > second one — in another cluster, another namespace, anywhere — and it comes up
-> with `partitions=0` and `Consumer IDLE` warnings, because the first instance
+> with `assigned=Some(0)` and `Consumer IDLE` warnings, because the first instance
 > still holds the assignment. It will look deployed and correlate nothing.
 > Always run step 4 before step 5.
 
@@ -2183,7 +2249,12 @@ kubectl logs -f -n "$NS" deployment/flexstream-hive-mind-correlator
 # ✅ DEDUP: "Eager eval: emitting deduplicated ring buffer union"
 # ✅ SINGLE-ZONE: "Single-zone window — skipping O(N²)" (expected when 1 zone active)
 # ✅ CORRELATION: "HiveMind: cross-zone fault cluster detected"
-# ⚠️  BLOCKED: "Consumer IDLE — no messages received partitions=0" → another instance holds the group
+# ⚠️  BLOCKED: "Consumer IDLE — no messages received … assigned=Some(0)" → another instance holds the group
+#     (`partitions=` counts only partitions with buffered rows, so it is 0 whenever the consumer is idle)
+# ❌ STUCK: "Liveness FAILED — Kafka source stuck" → see flexstream_source_stuck{source,topic}; the pod restarts
+#     (restart loop? STUCK_THRESHOLD_SECS=0 turns the restart off while you fix the cause)
+# ⚠️  OVER-SUBSCRIBED: "… group members subscribe to this topic but it has only N partition(s)" → more replicas or
+#     shared-group.id consumers than partitions; the extra members never get one and restart in a loop
 # ⚠️  NO CLUSTER: "no qualifying cross-zone clusters" → check min_zones config
 ```
 

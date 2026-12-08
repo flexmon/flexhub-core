@@ -441,6 +441,114 @@ async fn bq_query(
     Ok(result)
 }
 
+// ─── Snapshot Query (RecordBatch) ───
+
+/// Run a BQ query and return the whole result as one Arrow batch.
+///
+/// Used by `state_bootstrap` to read a snapshot. INT64/FLOAT64/BOOL map to
+/// their Arrow types, everything else (STRING, TIMESTAMP, NUMERIC, JSON,
+/// nested or repeated values) is returned as `Utf8`; a state table casts to
+/// its declared column types on upsert.
+pub async fn bq_query_batch(
+    project: &str,
+    sql: &str,
+    location: Option<&str>,
+) -> Result<arrow::record_batch::RecordBatch, String> {
+    let client = bq_http_client();
+    let resp = bq_query(&client, project, sql, location).await?;
+    bq_response_to_batch(&resp)
+}
+
+fn bq_snapshot_type(bq_type: &str) -> arrow::datatypes::DataType {
+    use arrow::datatypes::DataType;
+    match bq_type.to_uppercase().as_str() {
+        "INTEGER" | "INT64" => DataType::Int64,
+        "FLOAT" | "FLOAT64" => DataType::Float64,
+        "BOOLEAN" | "BOOL" => DataType::Boolean,
+        _ => DataType::Utf8,
+    }
+}
+
+fn bq_response_to_batch(resp: &BqQueryResponse) -> Result<arrow::record_batch::RecordBatch, String> {
+    use arrow::array::{ArrayRef, BooleanBuilder, Float64Builder, Int64Builder, StringBuilder};
+    use arrow::datatypes::{DataType, Field, Schema};
+
+    let schema = resp.schema.as_ref().ok_or("BQ response missing schema")?;
+    let rows: &[BqRow] = resp.rows.as_deref().unwrap_or(&[]);
+    let fields: Vec<Field> = schema
+        .fields
+        .iter()
+        .map(|f| Field::new(&f.name, bq_snapshot_type(&f.field_type), true))
+        .collect();
+
+    let mut columns: Vec<ArrayRef> = Vec::with_capacity(fields.len());
+    for (idx, field) in fields.iter().enumerate() {
+        fn cell(row: &BqRow, idx: usize) -> Option<&serde_json::Value> {
+            row.f.get(idx).and_then(|c| c.v.as_ref()).filter(|v| !v.is_null())
+        }
+        let bad = |row_no: usize, v: &serde_json::Value| {
+            format!("BQ column '{}' row {}: cannot read {} as {:?}", field.name(), row_no, v, field.data_type())
+        };
+        let array: ArrayRef = match field.data_type() {
+            DataType::Int64 => {
+                let mut b = Int64Builder::with_capacity(rows.len());
+                for (n, row) in rows.iter().enumerate() {
+                    match cell(row, idx) {
+                        None => b.append_null(),
+                        Some(v) => b.append_value(
+                            v.as_str().and_then(|s| s.parse().ok()).or_else(|| v.as_i64()).ok_or_else(|| bad(n, v))?,
+                        ),
+                    }
+                }
+                Arc::new(b.finish())
+            }
+            DataType::Float64 => {
+                let mut b = Float64Builder::with_capacity(rows.len());
+                for (n, row) in rows.iter().enumerate() {
+                    match cell(row, idx) {
+                        None => b.append_null(),
+                        Some(v) => b.append_value(
+                            v.as_str().and_then(|s| s.parse().ok()).or_else(|| v.as_f64()).ok_or_else(|| bad(n, v))?,
+                        ),
+                    }
+                }
+                Arc::new(b.finish())
+            }
+            DataType::Boolean => {
+                let mut b = BooleanBuilder::with_capacity(rows.len());
+                for (n, row) in rows.iter().enumerate() {
+                    match cell(row, idx) {
+                        None => b.append_null(),
+                        Some(v) => b.append_value(
+                            v.as_str().and_then(|s| s.parse().ok()).or_else(|| v.as_bool()).ok_or_else(|| bad(n, v))?,
+                        ),
+                    }
+                }
+                Arc::new(b.finish())
+            }
+            _ => {
+                let mut b = StringBuilder::with_capacity(rows.len(), rows.len() * 16);
+                for row in rows {
+                    match cell(row, idx) {
+                        None => b.append_null(),
+                        Some(serde_json::Value::String(s)) => b.append_value(s),
+                        Some(other) => b.append_value(other.to_string()),
+                    }
+                }
+                Arc::new(b.finish())
+            }
+        };
+        columns.push(array);
+    }
+
+    arrow::record_batch::RecordBatch::try_new_with_options(
+        Arc::new(Schema::new(fields)),
+        columns,
+        &arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(rows.len())),
+    )
+    .map_err(|e| format!("BQ response to Arrow: {}", e))
+}
+
 // ─── Dimension Load ───
 
 /// Load a dimension table from BQ into a LookupTable.
@@ -617,6 +725,44 @@ pub fn spawn_dimension_refresh(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bq_snapshot_batch_types_nulls_and_empty_results() {
+        use arrow::array::{Array, BooleanArray, Int64Array, StringArray};
+        let resp: BqQueryResponse = serde_json::from_value(serde_json::json!({
+            "schema": {"fields": [
+                {"name": "name", "type": "STRING"},
+                {"name": "n", "type": "INTEGER"},
+                {"name": "ok", "type": "BOOLEAN"},
+                {"name": "ts", "type": "TIMESTAMP"}
+            ]},
+            "rows": [
+                {"f": [{"v": "a"}, {"v": "7"}, {"v": "true"}, {"v": "1.7E9"}]},
+                {"f": [{"v": null}, {"v": null}, {"v": "false"}, {"v": null}]}
+            ]
+        })).unwrap();
+        let b = bq_response_to_batch(&resp).unwrap();
+        assert_eq!(b.num_rows(), 2);
+        let n = b.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!((n.value(0), n.is_null(1)), (7, true));
+        let ok = b.column(2).as_any().downcast_ref::<BooleanArray>().unwrap();
+        assert_eq!((ok.value(0), ok.value(1)), (true, false));
+        let name = b.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+        assert!(name.is_null(1));
+
+        // A query with no rows has no `rows` key but still yields the schema.
+        let empty: BqQueryResponse = serde_json::from_value(serde_json::json!({
+            "schema": {"fields": [{"name": "name", "type": "STRING"}]}
+        })).unwrap();
+        let b = bq_response_to_batch(&empty).unwrap();
+        assert_eq!((b.num_rows(), b.num_columns()), (0, 1));
+
+        let bad: BqQueryResponse = serde_json::from_value(serde_json::json!({
+            "schema": {"fields": [{"name": "n", "type": "INT64"}]},
+            "rows": [{"f": [{"v": "abc"}]}]
+        })).unwrap();
+        assert!(bq_response_to_batch(&bad).unwrap_err().contains("'n'"));
+    }
+
     use super::*;
 
     #[test]

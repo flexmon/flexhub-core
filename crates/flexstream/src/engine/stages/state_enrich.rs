@@ -5,7 +5,7 @@ use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use dashmap::DashMap;
 use std::sync::Arc;
-use tracing::warn;
+use tracing::{debug, trace};
 
 use crate::engine::stage::{Stage, StageBatch, StageContext};
 use crate::engine::stages::slot_window_state_update::SlotState;
@@ -33,8 +33,9 @@ pub struct StateField {
 #[async_trait]
 impl Stage for StateEnrichStage {
     async fn process(&self, input: StageBatch, _ctx: &StageContext) -> Result<Vec<StageBatch>> {
-        // Debug: log every state_enrich call
-        warn!(
+        // Per-call diagnostics are debug-level: at warn they ran on every batch
+        // and flooded the pod log (rotated within ~1-2 min on mach3 jobs).
+        debug!(
             "StateEnrich called table_name={:?} target_table={:?} rows={} slot_state_size={} direct_state_size={}",
             input.table_name,
             self.target_table,
@@ -54,7 +55,8 @@ impl Stage for StateEnrichStage {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
         let n = CALL_COUNT.fetch_add(1, Ordering::Relaxed);
-        if n % 500 == 0 {
+        // Scans the whole state map, so only when debug logging is on.
+        if n % 500 == 0 && tracing::enabled!(tracing::Level::DEBUG) {
             let mut field_coverage: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
             let mut sample_keys_by_fields: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
             for entry in self.state_slot.iter() {
@@ -66,12 +68,12 @@ impl Stage for StateEnrichStage {
                 let samples = sample_keys_by_fields.entry(fields_str).or_insert_with(Vec::new);
                 if samples.len() < 3 { samples.push(key); }
             }
-            warn!(
+            debug!(
                 "State map field-coverage (target={:?}): {:?}",
                 self.target_table, field_coverage
             );
             for (f, keys) in sample_keys_by_fields.iter() {
-                warn!("  fields=[{}] samples={:?}", f, keys);
+                debug!("  fields=[{}] samples={:?}", f, keys);
             }
         }
 
@@ -102,8 +104,8 @@ fn enrich_with_state(
 ) -> Result<RecordBatch> {
     let num_rows = batch.num_rows();
 
-    // Debug: dump input schema to check for duplicate fields BEFORE enrichment
-    warn!(
+    // Full schema dump (~5 KB per batch): trace only.
+    trace!(
         "StateEnrich input schema fields={} schema={:?}",
         batch.schema().fields().len(),
         batch.schema().fields().iter().enumerate()
@@ -131,7 +133,7 @@ fn enrich_with_state(
 
     // Debug: log sample keys and state size
     if num_rows > 0 {
-        warn!(
+        debug!(
             "State enrich batch rows={} sample_key={:?} slot_state_size={} direct_state_size={}",
             num_rows,
             keys.first(),
@@ -214,7 +216,7 @@ fn enrich_with_state(
                 if found_count > 0 || not_found_count > 5 {
                     // Sample a found value to verify it's non-zero
                     let sample_value = builder.values_slice().iter().find(|&&v| v != 0.0).copied();
-                    warn!(
+                    debug!(
                         "State enrich Float64 field={} found={} not_found={} key_in_state_no_field={} key_not_in_state={} sample_value={:?} sample_not_found={:?} sample_no_field={:?}",
                         state_field.name, found_count, not_found_count, key_in_state_but_missing_field, key_not_in_state, sample_value, sample_not_found_key, sample_key_in_state_no_field
                     );
@@ -251,7 +253,7 @@ fn enrich_with_state(
 
                 // Debug: log lookup results for String fields
                 if found_count > 0 || not_found_count > 5 {
-                    warn!(
+                    debug!(
                         "State enrich String field={} found={} not_found={} sample_value={:?} sample_not_found={:?}",
                         state_field.name, found_count, not_found_count, sample_value, sample_not_found_key
                     );
@@ -265,7 +267,7 @@ fn enrich_with_state(
         // Check if this field already exists in the schema
         if let Some(existing_idx) = fields.iter().position(|f| f.name() == &state_field.name) {
             // Replace existing field and array
-            warn!(
+            debug!(
                 "StateEnrich replacing existing field={} at index={} (was at index {}, now replacing)",
                 state_field.name, existing_idx, existing_idx
             );

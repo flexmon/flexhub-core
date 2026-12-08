@@ -2,6 +2,7 @@
 name = "flexstream-kafka-client"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Vendor-neutral Kafka client with two-level config merge, native property passthrough, and OIDC token management"
 authors = ["Flex Ecosystem Contributors"]
 

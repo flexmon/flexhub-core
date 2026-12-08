@@ -1,7 +1,9 @@
 //! Temporal (point-in-time) JOIN stage.
 //!
-//! For each row in the main batch, looks up the latest entry in the temporal
-//! reference table with `record_ts <= row[target_ts_column]` (within `max_lag_secs`).
+//! For each row in the main batch, looks up an entry in the temporal reference table
+//! near `row[target_ts_column]`, within `max_lag_secs`: by default the entry with the
+//! smallest absolute gap on either side (`match_mode: nearest`), or the latest entry
+//! with `record_ts <= target_ts` (`match_mode: at_or_before`).
 //! LEFT-join semantics: rows with no match get NULLs for the enriched columns.
 //!
 //! See `engine/temporal_join.rs` for the underlying TemporalLookupTable.
@@ -10,6 +12,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use std::sync::Arc;
 
+use crate::config::pipeline::TemporalMatchMode;
 use crate::engine::stage::{Stage, StageBatch, StageContext};
 use crate::engine::temporal_join::TemporalLookupTable;
 
@@ -25,11 +28,14 @@ pub struct TemporalJoinOp {
     /// alignment (e.g. record_ts). Must be Int64.
     pub target_ts_column: String,
     /// Maximum allowed lag between target_ts and the chosen entry's record_ts
-    /// (in seconds). Probes that find an entry older than this return None →
-    /// LEFT-join NULLs.
+    /// (in seconds). Probes whose candidate entry is farther than this from
+    /// target_ts return None → LEFT-join NULLs.
     pub max_lag_secs: i64,
+    /// Which entry a row matches: nearest on either side, or latest at-or-before.
+    pub match_mode: TemporalMatchMode,
     /// Optional `prefer_match` tie-break between the entries just before and just
-    /// after target_ts. `None` keeps plain nearest-entry selection.
+    /// after target_ts. `None` keeps plain nearest-entry selection. Only used with
+    /// `TemporalMatchMode::Nearest`.
     pub prefer_match: Option<PreferMatch>,
 }
 
@@ -86,7 +92,7 @@ impl Stage for TemporalJoinStage {
             };
             batch = op
                 .lookup_table
-                .enrich(&batch, key_idx, ts_idx, op.max_lag_secs, prefer)?;
+                .enrich(&batch, key_idx, ts_idx, op.max_lag_secs, op.match_mode, prefer)?;
         }
 
         Ok(vec![StageBatch {

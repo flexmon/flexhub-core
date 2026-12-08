@@ -21,6 +21,8 @@ use tracing::{debug, error, info, warn};
 use flexstream_kafka_client::OAuthContext;
 use prometheus::IntGauge;
 
+use crate::source::source_health::{now_secs, SourceHealth};
+
 /// A batch of Kafka messages for columnar processing.
 #[derive(Debug, Clone)]
 pub struct KafkaBatch {
@@ -58,12 +60,126 @@ pub struct ManagedConsumer {
     /// via `offsets_for_times`. Takes precedence over `seek_to_latest`. Used by the
     /// TemporalJoin consumer to rebuild per-key history on restart.
     replay_seconds: Option<u64>,
+    /// `group.id`, for the group-capacity warning (more members than partitions).
+    group_id: Option<String>,
     /// Shared partition count for the merge loop (AtomicUsize) and Prometheus gauge.
     partition_count_atomic: Arc<AtomicUsize>,
     partition_count_gauge: IntGauge,
+    /// Progress/state for the `/healthz` stuck check (CPENG-1372). None = not tracked.
+    health: Option<Arc<SourceHealth>>,
+}
+
+/// Parse `FLEXSTREAM_TEST_PAUSE_SOURCE=<source>[:after_secs]` (test hook).
+/// `<source>` is the source label used by the `flexstream_source_*` gauges:
+/// `0` (primary), `1`.. (union sources) or `join:<alias>` (join sources, which
+/// all have source_index 0). A trailing `:<digits>` is the delay.
+fn parse_test_pause(v: &str) -> Option<(String, u64)> {
+    let v = v.trim();
+    if v.is_empty() {
+        return None;
+    }
+    match v.rsplit_once(':') {
+        Some((label, after)) if !label.is_empty() && after.chars().all(|c| c.is_ascii_digit()) && !after.is_empty() => {
+            Some((label.to_string(), after.parse().ok()?))
+        }
+        _ => Some((v.to_string(), 0)),
+    }
+}
+
+fn test_pause_config() -> Option<(String, u64)> {
+    parse_test_pause(&std::env::var("FLEXSTREAM_TEST_PAUSE_SOURCE").ok()?)
+}
+
+/// Run a blocking librdkafka call without stalling the async worker thread.
+fn block_on_broker<T>(f: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
+}
+
+/// Topics in a classic consumer-protocol member's subscription metadata
+/// (`version: i16, topics: [i32 count][i16 len + bytes]...`). None if malformed.
+fn subscribed_topics(metadata: &[u8]) -> Option<Vec<String>> {
+    fn take<'a>(b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+        if b.len() < n {
+            return None;
+        }
+        let (head, tail) = b.split_at(n);
+        *b = tail;
+        Some(head)
+    }
+    let mut b = metadata;
+    let _version = take(&mut b, 2)?;
+    let count = i32::from_be_bytes(take(&mut b, 4)?.try_into().ok()?);
+    if count < 0 {
+        return None;
+    }
+    let mut topics = Vec::new();
+    for _ in 0..count {
+        let len = i16::from_be_bytes(take(&mut b, 2)?.try_into().ok()?);
+        if len < 0 {
+            return None;
+        }
+        topics.push(String::from_utf8(take(&mut b, len as usize)?.to_vec()).ok()?);
+    }
+    Some(topics)
+}
+
+/// Warning text when a group has more members on a topic than the topic has partitions.
+fn group_capacity_warning(members: usize, partitions: usize) -> Option<String> {
+    (partitions > 0 && members > partitions).then(|| format!(
+        "{members} group members subscribe to this topic but it has only {partitions} partition(s): \
+         {} member(s) never get a partition, and the liveness check restarts them in a loop. \
+         Reduce replicas, use a unique group.id, or set STUCK_THRESHOLD_SECS=0",
+        members - partitions))
 }
 
 impl ManagedConsumer {
+    /// Members of this consumer's group subscribed to its topic, and the topic's
+    /// partition count, when the broker reports both. Classic group protocol only:
+    /// a `group.protocol=consumer` (KIP-848) group returns no member metadata here.
+    fn group_capacity(&self) -> Option<(usize, usize)> {
+        let group = self.group_id.as_deref()?;
+        let timeout = std::time::Duration::from_secs(5);
+        let partitions = block_on_broker(|| self.consumer.fetch_metadata(Some(&self.topic), timeout))
+            .ok()?
+            .topics()
+            .iter()
+            .find(|t| t.name() == self.topic)?
+            .partitions()
+            .len();
+        let list = block_on_broker(|| self.consumer.fetch_group_list(Some(group), timeout)).ok()?;
+        let info = list.groups().iter().find(|g| g.name() == group)?;
+        let members = info
+            .members()
+            .iter()
+            .filter(|m| {
+                m.metadata()
+                    .and_then(subscribed_topics)
+                    .is_some_and(|t| t.iter().any(|t| *t == self.topic))
+            })
+            .count();
+        (members > 0).then_some((members, partitions))
+    }
+
+    /// Warn (at most every 5 min) when this source has had no partitions for 60 s
+    /// and its group has more members on the topic than the topic has partitions.
+    fn check_group_capacity(&self, unassigned_for: std::time::Duration, last_check: &mut Option<std::time::Instant>) {
+        if unassigned_for.as_secs() < 60 || last_check.map_or(false, |t| t.elapsed().as_secs() < 300) {
+            return;
+        }
+        *last_check = Some(std::time::Instant::now());
+        if let Some(msg) = self.group_capacity().and_then(|(m, p)| group_capacity_warning(m, p)) {
+            let source = self.health.as_ref()
+                .map(|h| h.source_label.clone())
+                .unwrap_or_else(|| self.source_index.to_string());
+            warn!(topic = %self.topic, source = %source, group = ?self.group_id, "{msg}");
+        }
+    }
+
     /// Create a new managed consumer with OAuthContext for OAUTHBEARER callback.
     /// `source_index` defaults to 0 (primary source).
     pub fn new(
@@ -109,9 +225,82 @@ impl ManagedConsumer {
             seek_to_latest,
             source_index,
             replay_seconds: None,
+            group_id: config.get("group.id").map(str::to_string),
             partition_count_atomic,
             partition_count_gauge,
+            health: None,
         })
+    }
+
+    /// Track this consumer's progress for the `/healthz` stuck check.
+    pub fn with_health(mut self, health: Arc<SourceHealth>) -> Self {
+        self.health = Some(health);
+        self
+    }
+
+    /// Send a batch, recording backpressure on the source's health so a full
+    /// channel is not mistaken for a stalled consumer. Returns false if the
+    /// channel is closed.
+    async fn send_batch(&self, tx: &mpsc::Sender<KafkaBatch>, batch: KafkaBatch) -> bool {
+        match tx.try_send(batch) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+            Err(mpsc::error::TrySendError::Full(batch)) => {
+                if let Some(h) = &self.health {
+                    h.send_blocked(now_secs());
+                }
+                let ok = tx.send(batch).await.is_ok();
+                if let Some(h) = &self.health {
+                    h.send_unblocked();
+                }
+                ok
+            }
+        }
+    }
+
+    /// Unread messages on the broker for the assigned partitions: high
+    /// watermark (ListOffsets, asked of the broker directly) minus the
+    /// consumer position. Partitions whose position is unknown and that have
+    /// never delivered a message are skipped. `Ok(-1)` when nothing is known;
+    /// `Err(())` when the broker query failed for every partition tried.
+    fn unread_messages(
+        &self,
+        assignment: &TopicPartitionList,
+        last_offsets: &std::collections::HashMap<i32, i64>,
+    ) -> Result<i64, ()> {
+        let positions = self.consumer.position().ok();
+        let mut total: i64 = 0;
+        let mut known = false;
+        let mut failed = false;
+        for tp in assignment.elements() {
+            let partition = tp.partition();
+            let position = positions
+                .as_ref()
+                .and_then(|p| p.find_partition(tp.topic(), partition))
+                .and_then(|e| match e.offset() {
+                    rdkafka::Offset::Offset(o) => Some(o),
+                    _ => None,
+                })
+                .or_else(|| last_offsets.get(&partition).map(|o| o + 1));
+            let Some(position) = position else { continue };
+            match block_on_broker(|| {
+                self.consumer.fetch_watermarks(tp.topic(), partition, std::time::Duration::from_secs(5))
+            }) {
+                Ok((_low, high)) => {
+                    total += (high - position).max(0);
+                    known = true;
+                }
+                Err(e) => {
+                    failed = true;
+                    warn!(topic = tp.topic(), partition, error = %e, "fetch_watermarks failed (stuck check)");
+                }
+            }
+        }
+        match (known, failed) {
+            (true, _) => Ok(total),
+            (false, true) => Err(()),
+            (false, false) => Ok(-1),
+        }
     }
 
     /// Enable a startup replay window. On startup (when no checkpoint offsets are
@@ -159,6 +348,7 @@ impl ManagedConsumer {
         // (event_time_lag > max_replay_seconds). Kafka committed offsets are not used as
         // a fallback for latest-offset — they are equally stale when the pipeline was behind.
         // ──────────────────────────────────────────────────────────────────────────────
+        let mut last_capacity_check: Option<std::time::Instant> = None;
         let should_seek = self.seek_to_latest || checkpoint_offsets.is_some() || self.replay_seconds.is_some();
         if should_seek {
             let seek_mode = if checkpoint_offsets.is_some() {
@@ -169,12 +359,24 @@ impl ManagedConsumer {
                 "latest"
             };
             info!(seek_mode, "Waiting for partition assignment...");
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+            let wait_started = std::time::Instant::now();
+            let deadline = wait_started + std::time::Duration::from_secs(300);
             loop {
                 let _ = tokio::time::timeout(
                     std::time::Duration::from_millis(500),
                     self.consumer.recv(),
                 ).await;
+                // A fatal error while joining (e.g. UNRELEASED_INSTANCE_ID under
+                // group.protocol=consumer) means no assignment will ever come;
+                // don't sit out the 300 s wait.
+                if let Some((code, reason)) = self.consumer.client().fatal_error() {
+                    error!(topic = %self.topic, ?code, reason = %reason,
+                        "Fatal Kafka consumer error while waiting for assignment — failing liveness");
+                    if let Some(h) = &self.health {
+                        h.mark_fatal(format!("{code:?}: {reason}"));
+                    }
+                    return Err(anyhow::anyhow!("fatal Kafka consumer error: {code:?}: {reason}"));
+                }
                 match self.consumer.assignment() {
                     Ok(tpl) if tpl.count() > 0 => {
                         let count = tpl.count();
@@ -275,6 +477,8 @@ impl ManagedConsumer {
                         break;
                     }
                     _ => {
+                        // An over-subscribed group member waits here with no partitions.
+                        self.check_group_capacity(wait_started.elapsed(), &mut last_capacity_check);
                         if std::time::Instant::now() > deadline {
                             warn!("Timed out waiting for partition assignment — starting without seek");
                             break;
@@ -295,6 +499,21 @@ impl ManagedConsumer {
         let mut throughput_count: u64 = 0;
         let mut throughput_batches: u64 = 0;
 
+        // Health tracking (CPENG-1372): last delivered offset per partition and
+        // the received total at the last progress stamp.
+        let mut last_offsets: std::collections::HashMap<i32, i64> = std::collections::HashMap::new();
+        let mut progress_total: u64 = 0;
+        let loop_started = std::time::Instant::now();
+        let my_label = self.health.as_ref()
+            .map(|h| h.source_label.clone())
+            .unwrap_or_else(|| self.source_index.to_string());
+        let mut test_pause = test_pause_config().filter(|(label, _)| *label == my_label);
+        let mut unassigned_since: Option<std::time::Instant> = None;
+        if let Some((ref label, after)) = test_pause {
+            warn!(source = %label, after_secs = after, topic = %self.topic,
+                "FLEXSTREAM_TEST_PAUSE_SOURCE set — this consumer will be PAUSED (test hook)");
+        }
+
         let mut stream = self.consumer.stream();
 
         loop {
@@ -314,6 +533,7 @@ impl ManagedConsumer {
                             let records = std::mem::take(
                                 partition_batches.get_mut(&partition).unwrap(),
                             );
+                            last_offsets.insert(partition, msg.offset());
                             let kafka_batch = KafkaBatch {
                                 partition,
                                 messages: records,
@@ -321,8 +541,11 @@ impl ManagedConsumer {
                                 source_index: self.source_index,
                             };
                             throughput_batches += 1;
-                            if tx.send(kafka_batch).await.is_err() {
+                            if !self.send_batch(&tx, kafka_batch).await {
                                 warn!("Batch channel closed, stopping consumer");
+                                if let Some(h) = &self.health {
+                                    h.mark_exited("batch channel closed");
+                                }
                                 return Ok(());
                             }
                         }
@@ -330,9 +553,22 @@ impl ManagedConsumer {
                 }
                 Ok(Some(Err(e))) => {
                     error!(error = %e, "Kafka consumer error");
+                    // A fatal error (e.g. FencedInstanceId with static membership)
+                    // leaves the consumer unusable; it would otherwise sit idle forever.
+                    if let Some((code, reason)) = self.consumer.client().fatal_error() {
+                        error!(topic = %self.topic, ?code, reason = %reason,
+                            "Fatal Kafka consumer error — consumer unusable, failing liveness");
+                        if let Some(h) = &self.health {
+                            h.mark_fatal(format!("{code:?}: {reason}"));
+                        }
+                        return Err(anyhow::anyhow!("fatal Kafka consumer error: {code:?}: {reason}"));
+                    }
                 }
                 Ok(None) => {
                     warn!("Kafka stream ended unexpectedly");
+                    if let Some(h) = &self.health {
+                        h.mark_exited("Kafka stream ended");
+                    }
                     break;
                 }
                 Err(_) => {
@@ -349,6 +585,7 @@ impl ManagedConsumer {
                     if !batch.is_empty() {
                         let records = std::mem::take(batch);
                         let offset = records.last().map(|r| r.offset).unwrap_or(0);
+                        last_offsets.insert(*partition, offset);
                         let count = records.len();
                         let kafka_batch = KafkaBatch {
                             partition: *partition,
@@ -358,8 +595,11 @@ impl ManagedConsumer {
                         };
                         flushed += count;
                         throughput_batches += 1;
-                        if tx.send(kafka_batch).await.is_err() {
+                        if !self.send_batch(&tx, kafka_batch).await {
                             warn!("Batch channel closed during flush");
+                            if let Some(h) = &self.health {
+                                h.mark_exited("batch channel closed");
+                            }
                             return Ok(());
                         }
                     }
@@ -367,12 +607,55 @@ impl ManagedConsumer {
                 if flushed > 0 {
                     debug!(flushed, total_received, "Consumer batch flush");
                 }
+                if total_received != progress_total {
+                    progress_total = total_received;
+                    if let Some(h) = &self.health {
+                        h.record_messages(now_secs());
+                    }
+                }
                 last_flush = std::time::Instant::now();
             }
 
             // Throughput logging every 5 seconds
             let elapsed = throughput_start.elapsed();
             if elapsed.as_secs() >= 5 {
+                // Health: assignment, and the broker unread check for an idle source.
+                let mut assigned: Option<usize> = None;
+                let mut unread: Option<i64> = None;
+                if self.health.is_some() || test_pause.is_some() {
+                    if let Ok(tpl) = self.consumer.assignment() {
+                        assigned = Some(tpl.count());
+                        if tpl.count() == 0 {
+                            let since = *unassigned_since.get_or_insert_with(std::time::Instant::now);
+                            self.check_group_capacity(since.elapsed(), &mut last_capacity_check);
+                        } else {
+                            unassigned_since = None;
+                        }
+                        if let Some(h) = &self.health {
+                            let now = now_secs();
+                            h.set_assignment(tpl.count(), now);
+                            if tpl.count() > 0 && h.unread_check_due(now) {
+                                match self.unread_messages(&tpl, &last_offsets) {
+                                    Ok(n) => {
+                                        h.set_unread(n, now);
+                                        unread = Some(n);
+                                    }
+                                    Err(()) => h.set_unread_failed(now),
+                                }
+                            }
+                        }
+                        if let Some((label, after)) = test_pause.clone() {
+                            if tpl.count() > 0 && loop_started.elapsed().as_secs() >= after {
+                                match self.consumer.pause(&tpl) {
+                                    Ok(()) => warn!(source = %label, topic = %self.topic,
+                                        "TEST HOOK: consumer paused (FLEXSTREAM_TEST_PAUSE_SOURCE)"),
+                                    Err(e) => warn!(error = %e, "TEST HOOK: pause failed"),
+                                }
+                                test_pause = None;
+                            }
+                        }
+                    }
+                }
                 let msgs_per_sec = throughput_count as f64 / elapsed.as_secs_f64();
                 let partitions_active = partition_batches.len();
                 let buffered: usize = partition_batches.values().map(|b| b.len()).sum();
@@ -387,9 +670,14 @@ impl ManagedConsumer {
                     );
                 } else {
                     warn!(
+                        topic = %self.topic,
+                        source_index = self.source_index,
                         total = total_received,
                         idle_secs = elapsed.as_secs(),
+                        // partitions with buffered rows, NOT the assignment (see `assigned`)
                         partitions = partitions_active,
+                        assigned = ?assigned,
+                        unread = ?unread,
                         buffered,
                         "Consumer IDLE — no messages received"
                     );
@@ -400,6 +688,9 @@ impl ManagedConsumer {
             }
         }
 
+        if let Some(h) = &self.health {
+            h.mark_exited("consumer loop ended");
+        }
         Ok(())
     }
 
@@ -487,5 +778,47 @@ impl ManagedConsumer {
             .context("Failed to commit offset")?;
         debug!(partition = partition, offset = offset, "Offset committed");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod test_pause_tests {
+    use super::{group_capacity_warning, parse_test_pause, subscribed_topics};
+
+    fn subscription(topics: &[&str]) -> Vec<u8> {
+        let mut b = vec![0u8, 1];
+        b.extend((topics.len() as i32).to_be_bytes());
+        for t in topics {
+            b.extend((t.len() as i16).to_be_bytes());
+            b.extend(t.as_bytes());
+        }
+        b.extend([0u8, 0, 0, 0]); // user_data (ignored)
+        b
+    }
+
+    #[test]
+    fn parses_subscription_topics() {
+        assert_eq!(subscribed_topics(&subscription(&["a", "topic.b"])),
+            Some(vec!["a".to_string(), "topic.b".to_string()]));
+        assert_eq!(subscribed_topics(&subscription(&[])), Some(vec![]));
+        assert_eq!(subscribed_topics(&[0, 1, 0, 0, 0, 2, 0, 1]), None);
+        assert_eq!(subscribed_topics(&[]), None);
+    }
+
+    #[test]
+    fn capacity_warning_only_when_members_exceed_partitions() {
+        assert!(group_capacity_warning(2, 1).unwrap().contains("1 member(s) never get a partition"));
+        assert!(group_capacity_warning(1, 1).is_none());
+        assert!(group_capacity_warning(1, 8).is_none());
+        assert!(group_capacity_warning(3, 0).is_none());
+    }
+
+    #[test]
+    fn parses_index_label_and_delay() {
+        assert_eq!(parse_test_pause("7:600"), Some(("7".into(), 600)));
+        assert_eq!(parse_test_pause("7"), Some(("7".into(), 0)));
+        assert_eq!(parse_test_pause("join:mmcms:300"), Some(("join:mmcms".into(), 300)));
+        assert_eq!(parse_test_pause("join:mmcms"), Some(("join:mmcms".into(), 0)));
+        assert_eq!(parse_test_pause(" "), None);
     }
 }

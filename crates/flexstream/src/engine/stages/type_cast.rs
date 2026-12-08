@@ -68,7 +68,7 @@ impl Stage for TypeCastStage {
             if let Some(cast_spec) = self.casts.iter().find(|c| c.column.as_str() == field.name()) {
                 let src_type = field.data_type().clone();
                 let (new_field, new_col) = cast_column(field, col, &cast_spec.target_type)?;
-                tracing::info!(
+                tracing::debug!(
                     column = %field.name(),
                     src = ?src_type,
                     dst = ?new_field.data_type(),

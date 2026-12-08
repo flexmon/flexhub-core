@@ -13,9 +13,15 @@
 //! are Int64/Int32, they are widened to f64 (lossless for values < 2^53).
 //!
 //! When `emit_window > 0`, the stage buffers emit triggers until companion
-//! metric timestamps fall within ±emit_window seconds, matching Flink's
-//! IntervalJoin ±N semantics. Buffered triggers are stored as single-row
-//! RecordBatches and resolved when later batches update state.
+//! metric timestamps fall within ±emit_window (in `dedup_ts_column` units),
+//! matching Flink's IntervalJoin ±N semantics. Buffered triggers are stored as
+//! single-row RecordBatches and resolved when later batches update state, or
+//! force-emitted with carried-forward values once `pending_timeout_ms` elapses.
+//! Optional `emit_window_before` / `emit_window_after` make the window asymmetric
+//! (Flink `between(-before, +after)`); unset → symmetric ±emit_window.
+//!
+//! Window mode only stores non-zero values by default (0 = absent). When `pivot_flags`
+//! is set, the flag decides which columns a row carries, so a real 0 updates state.
 
 use anyhow::Result;
 use arrow::array::*;
@@ -24,9 +30,14 @@ use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use dashmap::{DashMap, DashSet};
 use std::sync::Arc;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::engine::stage::{Stage, StageBatch, StageContext};
+use crate::state::recovery::normalize_epoch_to_ms;
+
+/// Legacy flush timeout, in raw epoch units, used when `pending_timeout_ms` is unset.
+/// Means 50 s on second-epoch sources but only 50 ms on Kafka (ms-epoch) sources.
+const LEGACY_FLUSH_TOLERANCE: i64 = 50;
 
 /// Pre-resolved key column type — eliminates per-row downcast in the hot loop.
 enum ResolvedKeyCol<'a> {
@@ -87,6 +98,17 @@ impl<'a> ResolvedPivotCol<'a> {
         }
     }
 
+    /// True when the value at `row` is NULL (or the column type is unsupported).
+    #[inline]
+    fn is_null(&self, row: usize) -> bool {
+        match self {
+            Self::F64(a) => a.is_null(row),
+            Self::I64(a) => a.is_null(row),
+            Self::I32(a) => a.is_null(row),
+            Self::Zero   => true,
+        }
+    }
+
     /// Check if the value at `row` is non-zero (metric was contributed by this row).
     /// In the EAV pivot pattern, the expression stage sets `IF(is_metric > 0, value, 0)`.
     /// A non-zero value means this row carries that metric. Zero means absent.
@@ -143,6 +165,8 @@ pub struct StatefulPivotStage {
     pub emit_on: String,
     pub pivot_columns: Vec<String>,
     /// Flag columns (1:1 with pivot_columns) — is_present detection for complete mode.
+    /// Window mode (opt-in): a flagged row updates that column's state even with value 0.
+    /// Empty → legacy window behaviour (only non-zero values update state).
     pub pivot_flags: Vec<String>,
     pub passthrough_flags: Vec<String>,
     pub state_ttl: i64,
@@ -151,6 +175,9 @@ pub struct StatefulPivotStage {
     pub dedup_key_columns: Option<Vec<String>>,
     pub dedup_set: Arc<DashSet<String>>,
     pub emit_window: i64,
+    /// Asymmetric window sides (dedup_ts_column units). None → emit_window (symmetric).
+    pub emit_window_before: Option<i64>,
+    pub emit_window_after: Option<i64>,
     pub pending_emits: Arc<DashMap<String, Vec<PendingEmit>>>,
     /// Completeness-based state: keyed by `entity_key|record_ts`.
     pub complete_state: Arc<DashMap<String, CompleteEntry>>,
@@ -160,6 +187,11 @@ pub struct StatefulPivotStage {
     /// Zero out pivot values on emit when their companion_ts is older than this (ms).
     /// Matches Flink tumble window behavior: no decoder in the current window → emit 0.
     pub pivot_max_age: Option<i64>,
+    /// Wall time (ms of batch epoch) a buffered trigger waits for companions before it is
+    /// force-emitted with carried-forward values. None → LEGACY_FLUSH_TOLERANCE epoch units.
+    pub pending_timeout_ms: Option<i64>,
+    /// Cap on buffered triggers per key. When exceeded, the oldest is force-emitted.
+    pub max_pending_per_key: Option<usize>,
 }
 
 #[async_trait]
@@ -272,8 +304,19 @@ impl Stage for StatefulPivotStage {
             .map(|&idx| ResolvedPivotCol::resolve(batch.column(idx)))
             .collect();
 
+        // Opt-in (pivot_flags set): a row "carries" pivot column i when its flag is non-zero
+        // and the value is non-NULL — so a real 0 updates state. Empty → legacy: carries
+        // only when the value is non-zero.
+        let resolved_window_flags: Vec<ResolvedPivotCol<'_>> = self.pivot_flags.iter()
+            .map(|f| schema.index_of(f)
+                .map(|idx| ResolvedPivotCol::resolve(batch.column(idx)))
+                .map_err(|_| anyhow::anyhow!("StatefulPivot pivot_flag column '{}' not found", f)))
+            .collect::<Result<Vec<_>>>()?;
+        let use_window_flags = !resolved_window_flags.is_empty();
+
         // Pre-allocate per-batch buffers
         let mut current_values = vec![0.0f64; n_pivots];
+        let mut row_carries = vec![false; n_pivots];
         let mut key_buf = String::with_capacity(128);
         let mut dk_buf = String::with_capacity(192); // C-2 fix: reusable dedup key buffer
         let mut companion_hits = 0usize;
@@ -329,6 +372,11 @@ impl Stage for StatefulPivotStage {
 
             for (i, rc) in resolved_pivot_cols.iter().enumerate() {
                 current_values[i] = rc.value(row);
+                row_carries[i] = if use_window_flags {
+                    resolved_window_flags[i].is_present(row) && !rc.is_null(row)
+                } else {
+                    current_values[i] != 0.0
+                };
             }
 
             let row_ts = dedup_ts_vals.as_ref().map(|v| v[row]).unwrap_or(0);
@@ -336,7 +384,7 @@ impl Stage for StatefulPivotStage {
             // For companion (non-trigger) rows: use companion_ts (ms) for value_ts tracking.
             // This gives fresh ms-granularity timestamps even when dedup_ts_column is null
             // on companion rows (e.g., decoder record_ts = null → row_ts = 0).
-            // Trigger rows with all-zero current_values skip the update via `val != 0.0`.
+            // Columns the row does not carry (`row_carries[i]` false) skip the update.
             let update_ts = companion_ts_arr
                 .and_then(|arr| { let ts = if arr.is_null(row) { 0 } else { arr.value(row) }; if ts != 0 { Some(ts) } else { None } })
                 .unwrap_or(row_ts);
@@ -351,7 +399,7 @@ impl Stage for StatefulPivotStage {
             });
             entry.last_seen_epoch = input.epoch;
             for (i, &val) in current_values.iter().enumerate() {
-                if val != 0.0 && update_ts >= entry.value_ts[i] {
+                if row_carries[i] && update_ts >= entry.value_ts[i] {
                     entry.values[i] = val;
                     entry.value_ts[i] = update_ts;
                 }
@@ -389,8 +437,8 @@ impl Stage for StatefulPivotStage {
                 let should_emit_now = if self.emit_window > 0 && row_ts != 0 {
                     (0..n_pivots).all(|i| {
                         Some(i) == trigger_pivot_idx
-                            || current_values[i] != 0.0
-                            || (entry.value_ts[i] != 0 && (row_ts - entry.value_ts[i]).abs() <= self.emit_window)
+                            || row_carries[i]
+                            || (entry.value_ts[i] != 0 && self.companion_in_window(row_ts, entry.value_ts[i]))
                     })
                 } else {
                     true
@@ -423,7 +471,7 @@ impl Stage for StatefulPivotStage {
                 } else {
                     // Buffer trigger for later resolution
                     let trigger_pivot_mask: Vec<bool> = (0..n_pivots)
-                        .map(|i| Some(i) == trigger_pivot_idx || current_values[i] != 0.0)
+                        .map(|i| Some(i) == trigger_pivot_idx || row_carries[i])
                         .collect();
                     // Log before dropping the entry so we borrow value_ts in-place.
                     debug!(
@@ -436,10 +484,32 @@ impl Stage for StatefulPivotStage {
                     drop(entry);
                     let mini_batch = extract_single_row(batch, row)?;
                     let emit = PendingEmit { batch: mini_batch, trigger_ts: row_ts, epoch: input.epoch, trigger_pivot_mask };
-                    if let Some(mut v) = self.pending_emits.get_mut(key_buf.as_str()) {
+                    let evicted: Vec<PendingEmit> = {
+                        let mut v = match self.pending_emits.get_mut(key_buf.as_str()) {
+                            Some(v) => v,
+                            None => self.pending_emits.entry(key_buf.clone()).or_default(),
+                        };
                         v.push(emit);
-                    } else {
-                        self.pending_emits.entry(key_buf.clone()).or_default().push(emit);
+                        match self.max_pending_per_key {
+                            Some(cap) if v.len() > cap => {
+                                let excess = v.len() - cap;
+                                v.drain(..excess).collect()
+                            }
+                            _ => Vec::new(),
+                        }
+                    };
+                    if !evicted.is_empty() {
+                        warn!(
+                            key = %key_buf,
+                            evicted = evicted.len(),
+                            max_pending_per_key = ?self.max_pending_per_key,
+                            "StatefulPivot pending cap exceeded — force-emitting oldest triggers"
+                        );
+                        if let Some(state_entry) = self.state.get(key_buf.as_str()) {
+                            for pending in &evicted {
+                                resolved_batches.push(self.resolve_with_values(pending, &state_entry.values)?);
+                            }
+                        }
                     }
                     continue;
                 }
@@ -614,6 +684,17 @@ impl Stage for StatefulPivotStage {
 }
 
 impl StatefulPivotStage {
+    /// True when a companion value timestamp counts as "current" for a trigger:
+    /// `trigger_ts - before <= value_ts <= trigger_ts + after`. With both sides unset this
+    /// is exactly the legacy `|trigger_ts - value_ts| <= emit_window`.
+    #[inline]
+    fn companion_in_window(&self, trigger_ts: i64, value_ts: i64) -> bool {
+        let before = self.emit_window_before.unwrap_or(self.emit_window);
+        let after = self.emit_window_after.unwrap_or(self.emit_window);
+        let d = value_ts - trigger_ts;
+        d >= -before && d <= after
+    }
+
     /// Completeness-based processing: accumulate metrics per entity+timestamp,
     /// emit the instant all pivot columns have been received.
     ///
@@ -854,23 +935,11 @@ impl StatefulPivotStage {
                 let mask = &pending_list[i].trigger_pivot_mask;
                 let companions_current = (0..n_pivots).all(|pi| {
                     mask[pi]
-                        || (value_ts[pi] != 0 && (trigger_ts - value_ts[pi]).abs() <= self.emit_window)
+                        || (value_ts[pi] != 0 && self.companion_in_window(trigger_ts, value_ts[pi]))
                 });
                 if companions_current {
                     let pending = pending_list.remove(i);
-                    // Restore original column types using the pending batch's schema
-                    let pending_pivot_types: Vec<DataType> = self.pivot_columns.iter()
-                        .map(|col| {
-                            pending.batch.schema().index_of(col)
-                                .map(|idx| pending.batch.schema().field(idx).data_type().clone())
-                                .unwrap_or(DataType::Float64)
-                        })
-                        .collect();
-                    let replaced = replace_pivot_values(
-                        &pending.batch, &self.pivot_columns, &pending_pivot_types, values,
-                        &pending.trigger_pivot_mask,
-                    )?;
-                    resolved.push(replaced);
+                    resolved.push(self.resolve_with_values(&pending, values)?);
                     resolved_count += 1;
                 } else {
                     let distances: Vec<i64> = (0..n_pivots)
@@ -902,41 +971,59 @@ impl StatefulPivotStage {
         Ok(())
     }
 
-    /// Flush timed-out pending emits.
-    /// Uses 50x emit_window as timeout so companion metrics from other
-    /// partitions have time to arrive and update shared state.
+    /// Rebuild a buffered trigger row with the given pivot values, restoring the
+    /// original pivot column types from the pending batch's schema.
+    fn resolve_with_values(&self, pending: &PendingEmit, values: &[f64]) -> Result<RecordBatch> {
+        let pending_pivot_types: Vec<DataType> = self.pivot_columns.iter()
+            .map(|col| {
+                pending.batch.schema().index_of(col)
+                    .map(|idx| pending.batch.schema().field(idx).data_type().clone())
+                    .unwrap_or(DataType::Float64)
+            })
+            .collect();
+        replace_pivot_values(
+            &pending.batch, &self.pivot_columns, &pending_pivot_types, values,
+            &pending.trigger_pivot_mask,
+        )
+    }
+
+    /// True when a trigger buffered at `pending_epoch` has waited past the timeout.
+    /// With `pending_timeout_ms` set, both epochs are normalised to ms first so the
+    /// timeout means the same on second-epoch and ms-epoch (Kafka) sources.
+    fn pending_expired(&self, pending_epoch: i64, current_epoch: i64) -> bool {
+        match self.pending_timeout_ms {
+            Some(timeout_ms) => {
+                normalize_epoch_to_ms(current_epoch) - normalize_epoch_to_ms(pending_epoch) > timeout_ms
+            }
+            None => current_epoch > pending_epoch + LEGACY_FLUSH_TOLERANCE,
+        }
+    }
+
+    /// Flush timed-out pending emits with carried-forward state values, so companion
+    /// metrics from other partitions have time to arrive and update shared state.
     pub fn flush_pending(
         &self,
         current_epoch: i64,
         resolved: &mut Vec<RecordBatch>,
     ) -> Result<()> {
-        let flush_tolerance = 50i64;
-
         let keys_to_clean: Vec<String> = self.pending_emits.iter()
-            .filter(|e| e.value().iter().any(|p| current_epoch > p.epoch + flush_tolerance / 2))
+            .filter(|e| e.value().iter().any(|p| self.pending_expired(p.epoch, current_epoch)))
             .map(|e| e.key().clone())
             .collect();
         let mut flushed_count = 0usize;
+        let mut dropped_count = 0usize;
         for key in keys_to_clean {
             if let Some(mut pending_list) = self.pending_emits.get_mut(&key) {
                 let mut i = 0;
                 while i < pending_list.len() {
-                    if current_epoch > pending_list[i].epoch + flush_tolerance {
+                    if self.pending_expired(pending_list[i].epoch, current_epoch) {
                         let pending = pending_list.remove(i);
                         if let Some(state_entry) = self.state.get(&key) {
-                            let pending_pivot_types: Vec<DataType> = self.pivot_columns.iter()
-                                .map(|col| {
-                                    pending.batch.schema().index_of(col)
-                                        .map(|idx| pending.batch.schema().field(idx).data_type().clone())
-                                        .unwrap_or(DataType::Float64)
-                                })
-                                .collect();
-                            let replaced = replace_pivot_values(
-                                &pending.batch, &self.pivot_columns, &pending_pivot_types, &state_entry.values,
-                                &pending.trigger_pivot_mask,
-                            )?;
-                            resolved.push(replaced);
+                            resolved.push(self.resolve_with_values(&pending, &state_entry.values)?);
                             flushed_count += 1;
+                        } else {
+                            // State evicted while the trigger was buffered — nothing to carry forward.
+                            dropped_count += 1;
                         }
                     } else {
                         i += 1;
@@ -951,8 +1038,14 @@ impl StatefulPivotStage {
             info!(
                 flushed = flushed_count,
                 remaining_pending = self.pending_emits.len(),
-                flush_tolerance,
+                pending_timeout_ms = ?self.pending_timeout_ms,
                 "StatefulPivot flushed timed-out pending emits"
+            );
+        }
+        if dropped_count > 0 {
+            warn!(
+                dropped = dropped_count,
+                "StatefulPivot dropped timed-out pending emits — key state already evicted"
             );
         }
         Ok(())
@@ -1102,10 +1195,14 @@ mod tests {
             dedup_key_columns: None,
             dedup_set: Arc::new(DashSet::new()),
             emit_window: 0,
+            emit_window_before: None,
+            emit_window_after: None,
             pending_emits: Arc::new(DashMap::new()),
             complete_state: Arc::new(DashMap::new()),
             companion_ts_column: None,
             pivot_max_age: None,
+            pending_timeout_ms: None,
+            max_pending_per_key: None,
         }
     }
 
@@ -1210,11 +1307,99 @@ mod tests {
             dedup_key_columns: None,
             dedup_set: Arc::new(DashSet::new()),
             emit_window,
+            emit_window_before: None,
+            emit_window_after: None,
             pending_emits: Arc::new(DashMap::new()),
             complete_state: Arc::new(DashMap::new()),
             companion_ts_column: None,
             pivot_max_age: None,
+            pending_timeout_ms: None,
+            max_pending_per_key: None,
         }
+    }
+
+    /// Buffer one trigger (companion never seen) for `entity-1` at the given epoch.
+    async fn buffer_one_trigger(stage: &StatefulPivotStage, record_ts: i64, epoch: i64) {
+        let batch = make_time_pivot_batch(
+            vec!["entity-1"], vec![0.0], vec![50.0], vec![record_ts], vec![1.0],
+        );
+        let ctx = StageContext::test_default();
+        let input = StageBatch { table_name: Some("test".to_string()), batch, epoch };
+        let outputs = stage.process(input, &ctx).await.unwrap();
+        assert!(outputs.is_empty(), "trigger without companion must buffer");
+    }
+
+    /// Kafka sources use ms epochs: pending_timeout_ms must wait the full timeout,
+    /// not the legacy 50 epoch units (= 50 ms).
+    #[tokio::test]
+    async fn test_pending_timeout_ms_on_ms_epochs() {
+        let mut stage = make_temporal_stage(5_000);
+        stage.pending_timeout_ms = Some(50_000);
+        let t0 = 1_761_000_000_000i64; // ms epoch
+        buffer_one_trigger(&stage, t0, t0).await;
+
+        let mut resolved = vec![];
+        stage.flush_pending(t0 + 100, &mut resolved).unwrap();
+        assert!(resolved.is_empty(), "100 ms later must still be pending (legacy flushed at 50 ms)");
+        stage.flush_pending(t0 + 50_000, &mut resolved).unwrap();
+        assert!(resolved.is_empty(), "exactly at timeout must still be pending");
+        stage.flush_pending(t0 + 50_001, &mut resolved).unwrap();
+        assert_eq!(resolved.len(), 1, "past timeout must flush");
+        assert!(stage.pending_emits.is_empty());
+    }
+
+    /// Second-epoch sources: the same pending_timeout_ms means the same wall time.
+    #[tokio::test]
+    async fn test_pending_timeout_ms_on_second_epochs() {
+        let mut stage = make_temporal_stage(5);
+        stage.pending_timeout_ms = Some(50_000);
+        let t0 = 1_761_000_000i64; // seconds epoch
+        buffer_one_trigger(&stage, t0, t0).await;
+
+        let mut resolved = vec![];
+        stage.flush_pending(t0 + 50, &mut resolved).unwrap();
+        assert!(resolved.is_empty(), "50 s later must still be pending");
+        stage.flush_pending(t0 + 51, &mut resolved).unwrap();
+        assert_eq!(resolved.len(), 1, "51 s later must flush");
+    }
+
+    /// Without pending_timeout_ms the legacy 50-epoch-unit tolerance is kept.
+    #[tokio::test]
+    async fn test_pending_timeout_unset_keeps_legacy_tolerance() {
+        let stage = make_temporal_stage(5_000);
+        let t0 = 1_761_000_000_000i64;
+        buffer_one_trigger(&stage, t0, t0).await;
+
+        let mut resolved = vec![];
+        stage.flush_pending(t0 + 50, &mut resolved).unwrap();
+        assert!(resolved.is_empty());
+        stage.flush_pending(t0 + 51, &mut resolved).unwrap();
+        assert_eq!(resolved.len(), 1, "legacy: flushes after 50 ms on ms epochs");
+    }
+
+    /// max_pending_per_key force-emits the oldest triggers instead of growing unbounded.
+    #[tokio::test]
+    async fn test_max_pending_per_key_force_emits_oldest() {
+        let mut stage = make_temporal_stage(5_000);
+        stage.pending_timeout_ms = Some(60_000);
+        stage.max_pending_per_key = Some(2);
+
+        let ctx = StageContext::test_default();
+        let t0 = 1_761_000_000_000i64;
+        let mut emitted = 0usize;
+        for i in 0..3i64 {
+            let batch = make_time_pivot_batch(
+                vec!["entity-1"], vec![0.0], vec![50.0 + i as f64], vec![t0 + i * 60_000], vec![1.0],
+            );
+            let input = StageBatch { table_name: Some("test".to_string()), batch, epoch: t0 + i };
+            for out in stage.process(input, &ctx).await.unwrap() {
+                emitted += out.batch.num_rows();
+            }
+        }
+        assert_eq!(emitted, 1, "third trigger must force-emit the oldest");
+        assert_eq!(stage.pending_emits.get("entity-1").unwrap().len(), 2, "cap holds at 2");
+        assert_eq!(stage.pending_emits.get("entity-1").unwrap()[0].trigger_ts, t0 + 60_000,
+            "oldest (t0) was the one evicted");
     }
 
     #[tokio::test]
@@ -1240,7 +1425,7 @@ mod tests {
         
         assert_eq!(stage.pending_emits.get("entity-1").unwrap().len(), 2, "Both rows should be buffered");
 
-        // Now advance epoch past the flush_tolerance (which is hardcoded to 50)
+        // Now advance epoch past LEGACY_FLUSH_TOLERANCE (50; pending_timeout_ms unset)
         let mut resolved = vec![];
         stage.flush_pending(55, &mut resolved).unwrap(); // 55 > 1 + 50/2 (1 + 25 = 26)
         
@@ -1279,6 +1464,188 @@ mod tests {
         
         assert_eq!(comp_col.value(0), 100.0, "Carried forward the 100.0 from row 1");
         assert_eq!(trig_col.value(0), 50.0, "Used 50.0 from row 2");
+    }
+
+    // ─── Scheduler/decoder (EU, VS3 L2) shape: pivot_flags + asymmetric window ───
+
+    /// One row of the scheduler/decoder pivot. `delta: None` = NULL delta.
+    struct SdRow { decoder: bool, total: f64, delta: Option<f64>, ts: i64 }
+
+    fn dec(total: f64, delta: Option<f64>, ts: i64) -> SdRow { SdRow { decoder: true, total, delta, ts } }
+    fn sch(ts: i64) -> SdRow { SdRow { decoder: false, total: 0.0, delta: None, ts } }
+
+    fn make_sd_batch(rows: &[SdRow]) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("bsid", DataType::Utf8, false),
+            Field::new("xport_total", DataType::Float64, true),
+            Field::new("xport_delta", DataType::Float64, true),
+            Field::new("is_decoder", DataType::Float64, true),
+            Field::new("is_scheduler", DataType::Float64, true),
+            Field::new("record_ts", DataType::Int64, true),
+        ]));
+        let total: Float64Array = rows.iter()
+            .map(|r| if r.decoder { Some(r.total) } else { None }).collect();
+        let delta: Float64Array = rows.iter()
+            .map(|r| if r.decoder { r.delta } else { None }).collect();
+        RecordBatch::try_new(schema, vec![
+            Arc::new(StringArray::from(vec!["b1"; rows.len()])),
+            Arc::new(total),
+            Arc::new(delta),
+            Arc::new(Float64Array::from(rows.iter().map(|r| if r.decoder { 1.0 } else { 0.0 }).collect::<Vec<_>>())),
+            Arc::new(Float64Array::from(rows.iter().map(|r| if r.decoder { 0.0 } else { 1.0 }).collect::<Vec<_>>())),
+            Arc::new(Int64Array::from(rows.iter().map(|r| r.ts).collect::<Vec<_>>())),
+        ]).unwrap()
+    }
+
+    fn make_sd_stage(emit_window: i64, with_flags: bool) -> StatefulPivotStage {
+        StatefulPivotStage {
+            key_columns: vec!["bsid".into()],
+            emit_mode: EmitMode::Window,
+            emit_on: "is_scheduler".into(),
+            pivot_columns: vec!["xport_total".into(), "xport_delta".into()],
+            pivot_flags: if with_flags { vec!["is_decoder".into(), "is_decoder".into()] } else { vec![] },
+            passthrough_flags: vec![],
+            state_ttl: 300_000,
+            state: Arc::new(DashMap::new()),
+            dedup_ts_column: Some("record_ts".into()),
+            dedup_key_columns: None,
+            dedup_set: Arc::new(DashSet::new()),
+            emit_window,
+            emit_window_before: None,
+            emit_window_after: None,
+            pending_emits: Arc::new(DashMap::new()),
+            complete_state: Arc::new(DashMap::new()),
+            companion_ts_column: None,
+            pivot_max_age: None,
+            pending_timeout_ms: Some(60_000),
+            max_pending_per_key: Some(10),
+        }
+    }
+
+    /// Run one batch; return emitted (xport_total, xport_delta) pairs.
+    async fn run_sd(stage: &StatefulPivotStage, rows: &[SdRow], epoch: i64) -> Vec<(f64, f64)> {
+        let ctx = StageContext::test_default();
+        let input = StageBatch { table_name: Some("t".into()), batch: make_sd_batch(rows), epoch };
+        let mut out = vec![];
+        for b in stage.process(input, &ctx).await.unwrap() {
+            let t = b.batch.column_by_name("xport_total").unwrap().as_any().downcast_ref::<Float64Array>().unwrap().clone();
+            let d = b.batch.column_by_name("xport_delta").unwrap().as_any().downcast_ref::<Float64Array>().unwrap().clone();
+            for i in 0..b.batch.num_rows() { out.push((t.value(i), d.value(i))); }
+        }
+        out
+    }
+
+    const T0: i64 = 1_761_000_000_000; // ms epoch
+
+    /// Regression guard: without pivot_flags a decoder delta of 0 is still treated as
+    /// absent (legacy carry-forward). Documents the behaviour other jobs keep.
+    #[tokio::test]
+    async fn test_window_no_flags_keeps_legacy_zero_as_absent() {
+        let stage = make_sd_stage(0, false);
+        run_sd(&stage, &[dec(1000.0, Some(100.0), T0)], T0).await;
+        run_sd(&stage, &[dec(1000.0, Some(0.0), T0 + 60_000)], T0 + 60_000).await;
+        let out = run_sd(&stage, &[sch(T0 + 61_000)], T0 + 61_000).await;
+        assert_eq!(out, vec![(1000.0, 100.0)], "legacy carries last non-zero delta");
+    }
+
+    /// Fix A: with pivot_flags a flagged decoder row stores its real 0 delta
+    /// (VS3 L2 example: bsid 12000200c944, 2026-10-25 02:05:40).
+    #[tokio::test]
+    async fn test_window_pivot_flags_store_zero_delta() {
+        let stage = make_sd_stage(0, true);
+        run_sd(&stage, &[dec(1000.0, Some(100.0), T0)], T0).await;
+        run_sd(&stage, &[dec(1000.0, Some(0.0), T0 + 60_000)], T0 + 60_000).await;
+        let out = run_sd(&stage, &[sch(T0 + 61_000)], T0 + 61_000).await;
+        assert_eq!(out, vec![(1000.0, 0.0)], "zero delta must not be replaced by the stale 100");
+    }
+
+    /// Fix A: a NULL value is still skipped even when the row is flagged.
+    #[tokio::test]
+    async fn test_window_pivot_flags_skip_null_values() {
+        let stage = make_sd_stage(0, true);
+        run_sd(&stage, &[dec(1000.0, Some(100.0), T0)], T0).await;
+        run_sd(&stage, &[dec(1200.0, None, T0 + 60_000)], T0 + 60_000).await;
+        let out = run_sd(&stage, &[sch(T0 + 61_000)], T0 + 61_000).await;
+        assert_eq!(out, vec![(1200.0, 100.0)], "NULL delta keeps previous; total updates");
+    }
+
+    /// Fix A: scheduler (trigger) rows never touch decoder columns when flags are set.
+    #[tokio::test]
+    async fn test_window_pivot_flags_trigger_rows_do_not_update_state() {
+        let stage = make_sd_stage(0, true);
+        run_sd(&stage, &[dec(1000.0, Some(100.0), T0)], T0).await;
+        let out = run_sd(&stage, &[sch(T0 + 1_000), sch(T0 + 61_000)], T0 + 61_000).await;
+        assert_eq!(out, vec![(1000.0, 100.0), (1000.0, 100.0)]);
+    }
+
+    /// Fix A with emit_window: an idle (delta 0) decoder reading resolves a buffered
+    /// trigger. Legacy leaves it pending because the delta column's ts never advances.
+    #[tokio::test]
+    async fn test_window_pivot_flags_zero_delta_resolves_pending() {
+        for (with_flags, expect) in [(true, vec![(1000.0, 0.0)]), (false, vec![])] {
+            let stage = make_sd_stage(50_000, with_flags);
+            run_sd(&stage, &[dec(1000.0, Some(100.0), T0)], T0).await;
+            // Scheduler 70 s after the last decoder reading → not current → buffered.
+            assert!(run_sd(&stage, &[sch(T0 + 70_000)], T0 + 70_000).await.is_empty());
+            let out = run_sd(&stage, &[dec(1000.0, Some(0.0), T0 + 80_000)], T0 + 80_000).await;
+            assert_eq!(out, expect, "with_flags={}", with_flags);
+            assert_eq!(stage.pending_emits.is_empty(), with_flags);
+        }
+    }
+
+    /// Fix B: unset before/after is exactly the legacy symmetric ±emit_window check.
+    #[test]
+    fn test_companion_in_window_unset_matches_symmetric() {
+        let stage = make_sd_stage(50_000, false);
+        for d in [-50_001i64, -50_000, -10_001, -10_000, 0, 10_000, 50_000, 50_001] {
+            assert_eq!(stage.companion_in_window(T0, T0 + d), d.abs() <= 50_000, "d={}", d);
+        }
+    }
+
+    /// Fix B: asymmetric bounds are inclusive on both sides.
+    #[test]
+    fn test_companion_in_window_asymmetric_bounds() {
+        let mut stage = make_sd_stage(50_000, false);
+        stage.emit_window_before = Some(10_000);
+        stage.emit_window_after = Some(50_000);
+        for (d, ok) in [(-10_001i64, false), (-10_000, true), (0, true), (50_000, true), (50_001, false)] {
+            assert_eq!(stage.companion_in_window(T0, T0 + d), ok, "d={}", d);
+        }
+        // Only one side set → the other defaults to emit_window.
+        stage.emit_window_after = None;
+        assert!(stage.companion_in_window(T0, T0 + 50_000));
+        assert!(!stage.companion_in_window(T0, T0 - 10_001));
+    }
+
+    /// Fix B (EU case): previous decoder reading 30 s before the scheduler.
+    /// Symmetric ±50 s pairs it immediately (stale); asymmetric −10/+50 s waits for the
+    /// decoder reading that arrives 20 s after the scheduler.
+    #[tokio::test]
+    async fn test_asymmetric_window_waits_for_next_decoder_reading() {
+        // Symmetric (legacy): emits immediately with the previous reading.
+        let stage = make_sd_stage(50_000, true);
+        run_sd(&stage, &[dec(1000.0, Some(100.0), T0 - 30_000)], T0 - 30_000).await;
+        assert_eq!(run_sd(&stage, &[sch(T0)], T0).await, vec![(1000.0, 100.0)]);
+
+        // Asymmetric: buffers, then resolves with the next reading.
+        let mut stage = make_sd_stage(50_000, true);
+        stage.emit_window_before = Some(10_000);
+        stage.emit_window_after = Some(50_000);
+        run_sd(&stage, &[dec(1000.0, Some(100.0), T0 - 30_000)], T0 - 30_000).await;
+        assert!(run_sd(&stage, &[sch(T0)], T0).await.is_empty(), "previous reading is not current");
+        let out = run_sd(&stage, &[dec(1250.0, Some(250.0), T0 + 20_000)], T0 + 20_000).await;
+        assert_eq!(out, vec![(1250.0, 250.0)]);
+        assert!(stage.pending_emits.is_empty());
+    }
+
+    /// Fix B: a decoder reading within `before` of the scheduler still emits immediately.
+    #[tokio::test]
+    async fn test_asymmetric_window_emits_immediately_when_recent() {
+        let mut stage = make_sd_stage(50_000, true);
+        stage.emit_window_before = Some(10_000);
+        stage.emit_window_after = Some(50_000);
+        run_sd(&stage, &[dec(1000.0, Some(100.0), T0 - 5_000)], T0 - 5_000).await;
+        assert_eq!(run_sd(&stage, &[sch(T0)], T0).await, vec![(1000.0, 100.0)]);
     }
 }
 

@@ -6,7 +6,7 @@ use dashmap::DashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::engine::stage::{Stage, StageBatch, StageContext};
 
@@ -58,11 +58,15 @@ pub struct DirectStateUpdateStage {
     pub state: Arc<DashMap<String, StateRecord>>,
     /// Named state table to write instead of `state` (`state_table:` in YAML).
     pub table: Option<Arc<crate::state::table::StateTable>>,
+    /// Forward batches that match no update instead of dropping them.
+    pub pass_through_unmatched: bool,
 }
 
 #[derive(Clone)]
 pub struct DirectUpdate {
     pub source_tag: String,
+    /// When set, matches batches by `__source_index__` instead of the legacy tag.
+    pub source_index: Option<i64>,
     pub state_fields: Vec<StateFieldUpdate>,
 }
 
@@ -72,7 +76,7 @@ pub struct StateFieldUpdate {
     pub output: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct StateRecord {
     pub fields: std::collections::HashMap<String, StateValue>,
     /// Event-time of the most recent write to this entry, in epoch seconds
@@ -82,7 +86,7 @@ pub struct StateRecord {
     pub last_seen_secs: i64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum StateValue {
     Int64(i64),
     Float64(f64),
@@ -92,15 +96,6 @@ pub enum StateValue {
 #[async_trait]
 impl Stage for DirectStateUpdateStage {
     async fn process(&self, input: StageBatch, _ctx: &StageContext) -> Result<Vec<StageBatch>> {
-        // Debug: log every direct_state_update call
-        warn!(
-            "DirectStateUpdate called table_name={:?} target_table={:?} rows={} state_size={}",
-            input.table_name,
-            self.target_table,
-            input.batch.num_rows(),
-            self.state.len()
-        );
-
         // Target table filter
         if let Some(ref target) = self.target_table {
             if input.table_name.as_deref() != Some(target) {
@@ -108,40 +103,28 @@ impl Stage for DirectStateUpdateStage {
             }
         }
 
-        // Determine which update spec to use based on _source_tag
-        // For now, we'll try to find source_tag in the batch
-        let source_tag = extract_source_tag(&input.batch)?;
+        // Batches are single-source, so the first row's __source_index__ names the source.
+        let source_index = extract_source_index(&input.batch);
+        let source_tag = legacy_source_tag(source_index);
+        let update_spec = self.updates.iter().find(|u| match u.source_index {
+            Some(i) => source_index == Some(i),
+            None => u.source_tag == source_tag,
+        });
 
-        warn!(
-            "DirectStateUpdate source_tag={:?} available_tags={:?}",
-            source_tag,
-            self.updates.iter().map(|u| &u.source_tag).collect::<Vec<_>>()
-        );
-
-        // Find matching update spec
-        let update_spec = self.updates.iter()
-            .find(|u| u.source_tag == source_tag);
-
-        if let Some(spec) = update_spec {
-            warn!(
-                "DirectStateUpdate matched spec source_tag={:?} fields={:?}",
-                spec.source_tag,
-                spec.state_fields.iter().map(|f| (&f.field, &f.output)).collect::<Vec<_>>()
-            );
-            self.update_state(&input.batch, spec)?;
-            warn!(
-                "DirectStateUpdate after update state_size={} source_tag={:?}",
-                self.state.len(),
-                source_tag
-            );
-        } else {
-            warn!(
-                "DirectStateUpdate NO MATCH for source_tag={:?}",
-                source_tag
-            );
+        match update_spec {
+            Some(spec) => {
+                self.update_state(&input.batch, spec)?;
+                debug!(source_index = ?source_index, source_tag = %spec.source_tag, rows = input.batch.num_rows(), state_size = self.state.len(), "DirectStateUpdate applied");
+            }
+            None => {
+                debug!(source_index = ?source_index, source_tag = %source_tag, "DirectStateUpdate: no update matches this batch");
+                if self.pass_through_unmatched {
+                    return Ok(vec![input]);
+                }
+            }
         }
 
-        // Do NOT emit output — state-only stage
+        // State-only stage: matched batches are consumed.
         Ok(vec![])
     }
 
@@ -252,7 +235,7 @@ impl DirectStateUpdateStage {
                 updated_count += 1;
             }
 
-            warn!(
+            debug!(
                 "DirectStateUpdate field processed field={:?} → output={:?} updated={} nulls={} sample_key={:?} sample_value={:?}",
                 field_update.field,
                 field_update.output,
@@ -317,33 +300,21 @@ fn extract_state_value(col: &Arc<dyn arrow::array::Array>, row_idx: usize) -> St
     }
 }
 
-/// Extract source tag from batch by reading __source_index__ field.
-fn extract_source_tag(batch: &RecordBatch) -> Result<String> {
-    if let Ok(idx) = batch.schema().index_of("__source_index__") {
-        let col = batch.column(idx);
-        warn!(
-            "extract_source_tag __source_index__ field_type={:?} len={} null_count={}",
-            col.data_type(),
-            col.len(),
-            col.null_count()
-        );
-        if let Some(arr) = col.as_any().downcast_ref::<Int64Array>() {
-            if arr.len() > 0 && !arr.is_null(0) {
-                let value = arr.value(0);
-                let tag = match value {
-                    2 => "rldec_ut",
-                    3 => "mcast",
-                    _ => "unknown",
-                };
-                warn!("extract_source_tag __source_index__={} → tag={:?}", value, tag);
-                return Ok(tag.to_string());
-            }
-        }
-    } else {
-        warn!("extract_source_tag __source_index__ field not found in schema");
+/// First row's `__source_index__`, or `None` for a batch without one (snapshot rows).
+fn extract_source_index(batch: &RecordBatch) -> Option<i64> {
+    let idx = batch.schema().index_of("__source_index__").ok()?;
+    let arr = batch.column(idx).as_any().downcast_ref::<Int64Array>()?;
+    (arr.len() > 0 && !arr.is_null(0)).then(|| arr.value(0))
+}
+
+/// Tag for the two sources the original pipelines used; anything else is
+/// `"unknown"`. New pipelines set `source_index` on the update instead.
+fn legacy_source_tag(source_index: Option<i64>) -> &'static str {
+    match source_index {
+        Some(2) => "rldec_ut",
+        Some(3) => "mcast",
+        _ => "unknown",
     }
-    warn!("extract_source_tag returning 'unknown' (default)");
-    Ok("unknown".to_string())
 }
 
 #[cfg(test)]
@@ -359,6 +330,7 @@ mod tests {
             key_columns: vec!["macaddr".to_string()],
             updates: vec![DirectUpdate {
                 source_tag: "rldec_ut".to_string(),
+                source_index: None,
                 state_fields: vec![StateFieldUpdate {
                     field: "chip".to_string(),
                     output: "rl_chip_rate".to_string(),
@@ -366,6 +338,7 @@ mod tests {
             }],
             state: state.clone(),
             table: None,
+            pass_through_unmatched: false,
         };
         // Snapshot rows have no __source_index__; the role picks the mapping.
         let batch = RecordBatch::try_new(
@@ -391,6 +364,85 @@ mod tests {
         };
     }
 
+    fn union_batch(source_index: i64, macs: Vec<&str>, bsids: Vec<Option<&str>>) -> StageBatch {
+        let n = macs.len();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("modem_mac", DataType::Utf8, false),
+                Field::new("bsid", DataType::Utf8, true),
+                Field::new("__source_index__", DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(StringArray::from(macs)),
+                Arc::new(StringArray::from(bsids)),
+                Arc::new(Int64Array::from(vec![source_index; n])),
+            ],
+        )
+        .unwrap();
+        StageBatch { table_name: None, batch, epoch: 0 }
+    }
+
+    /// An event source (union source 1) keeps a state table current while the
+    /// primary source (index 0) flows on to the next stage.
+    #[tokio::test]
+    async fn event_source_updates_state_table_and_primary_passes_through() {
+        let registry = crate::state::table::StateTableRegistry::build(&[serde_yaml::from_str(
+            "name: modem_bsid\nkey: [modem_mac]\ncolumns: [bsid]",
+        )
+        .unwrap()])
+        .unwrap();
+        let table = registry.writer("modem_bsid", "test").unwrap();
+        let stage = DirectStateUpdateStage {
+            target_table: None,
+            key_columns: vec!["modem_mac".to_string()],
+            updates: vec![DirectUpdate {
+                source_tag: "events".to_string(),
+                source_index: Some(1),
+                state_fields: vec![StateFieldUpdate { field: "bsid".to_string(), output: "bsid".to_string() }],
+            }],
+            state: Arc::new(DashMap::new()),
+            table: Some(table.clone()),
+            pass_through_unmatched: true,
+        };
+        let ctx = StageContext::test_default();
+
+        let out = stage
+            .process(union_batch(1, vec!["m1", "m2"], vec![Some("b1"), None]), &ctx)
+            .await
+            .unwrap();
+        assert!(out.is_empty(), "event batches are consumed");
+        // A null BSID (e.g. a terminate event) creates the row but never blanks a value.
+        stage.process(union_batch(1, vec!["m1"], vec![None]), &ctx).await.unwrap();
+        assert_eq!(table.len(), 2);
+        let row = table.get("m1").unwrap().unwrap();
+        assert!(matches!(&row[1], crate::engine::join::LookupValue::Utf8(v) if v == "b1"));
+
+        let out = stage.process(union_batch(0, vec!["m1"], vec![Some("x")]), &ctx).await.unwrap();
+        assert_eq!(out.len(), 1, "primary batch must reach the next stage");
+        let row = table.get("m1").unwrap().unwrap();
+        assert!(matches!(&row[1], crate::engine::join::LookupValue::Utf8(v) if v == "b1"), "primary rows never write state");
+    }
+
+    #[tokio::test]
+    async fn unmatched_batches_are_dropped_unless_pass_through() {
+        let mut stage = DirectStateUpdateStage {
+            target_table: None,
+            key_columns: vec!["modem_mac".to_string()],
+            updates: vec![DirectUpdate {
+                source_tag: "events".to_string(),
+                source_index: Some(1),
+                state_fields: vec![],
+            }],
+            state: Arc::new(DashMap::new()),
+            table: None,
+            pass_through_unmatched: false,
+        };
+        let ctx = StageContext::test_default();
+        assert!(stage.process(union_batch(0, vec!["m1"], vec![Some("b")]), &ctx).await.unwrap().is_empty());
+        stage.pass_through_unmatched = true;
+        assert_eq!(stage.process(union_batch(0, vec!["m1"], vec![Some("b")]), &ctx).await.unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn test_direct_state_update() {
         let state = Arc::new(DashMap::new());
@@ -401,6 +453,7 @@ mod tests {
             updates: vec![
                 DirectUpdate {
                     source_tag: "rldec_ut".to_string(),
+                source_index: None,
                     state_fields: vec![
                         StateFieldUpdate {
                             field: "rl_chip_rate".to_string(),
@@ -411,6 +464,7 @@ mod tests {
             ],
             state: state.clone(),
             table: None,
+            pass_through_unmatched: false,
         };
 
         // Create test batch. `extract_source_tag` reads __source_index__
@@ -463,6 +517,7 @@ mod tests {
             key_columns: vec!["macaddr".to_string(), "bsid".to_string()],
             updates: vec![DirectUpdate {
                 source_tag: "rldec_ut".to_string(),
+                source_index: None,
                 state_fields: vec![StateFieldUpdate {
                     field: "rl_chip_rate".to_string(),
                     output: "rl_chip_rate".to_string(),
@@ -470,6 +525,7 @@ mod tests {
             }],
             state: state.clone(),
             table: None,
+            pass_through_unmatched: false,
         };
 
         // First batch — older event time

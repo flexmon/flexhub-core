@@ -74,10 +74,14 @@ fn make_pivot_stage(state_ttl: i64, emit_window: i64) -> StatefulPivotStage {
         dedup_key_columns: None,
         dedup_set:         Arc::new(DashSet::new()),
         emit_window,
+        emit_window_before: None,
+        emit_window_after: None,
         pending_emits:     Arc::new(DashMap::new()),
         complete_state:    Arc::new(DashMap::new()),
         companion_ts_column: None,
         pivot_max_age:     None,
+        pending_timeout_ms: None,
+        max_pending_per_key: None,
     }
 }
 

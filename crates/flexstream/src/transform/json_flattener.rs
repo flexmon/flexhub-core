@@ -10,7 +10,7 @@ use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use simd_json::prelude::*;
 use std::sync::Arc;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::config::pipeline::JsonColumnSpec;
 
@@ -79,6 +79,19 @@ impl JsonExtractPlan {
         broadcast_arrays: &[Arc<dyn arrow::array::Array>],
         broadcast_schema: &[Arc<Field>],
     ) -> Result<RecordBatch> {
+        self.extract_batch_with_stats(json_strings, broadcast_arrays, broadcast_schema)
+            .map(|(batch, _)| batch)
+    }
+
+    /// Like [`extract_batch`](Self::extract_batch), but also returns how many
+    /// input rows were skipped because their JSON failed to parse, so callers
+    /// can surface the drops as a metric instead of losing them silently.
+    pub fn extract_batch_with_stats(
+        &self,
+        json_strings: &[&str],
+        broadcast_arrays: &[Arc<dyn arrow::array::Array>],
+        broadcast_schema: &[Arc<Field>],
+    ) -> Result<(RecordBatch, u64)> {
         let schema = self.output_schema();
         let _num_cols = self.columns.len();
 
@@ -177,6 +190,7 @@ impl JsonExtractPlan {
             .collect();
 
         let mut total_rows = 0;
+        let mut parse_errors: u64 = 0;
         // Reusable buffer for simd_json in-place parsing (avoids per-row allocation)
         let mut json_buf: Vec<u8> = Vec::with_capacity(4096);
 
@@ -187,7 +201,11 @@ impl JsonExtractPlan {
             let parsed = match simd_json::to_borrowed_value(&mut json_buf) {
                 Ok(v) => v,
                 Err(e) => {
-                    debug!(error = %e, row = row_idx, "Failed to parse JSON, skipping row");
+                    parse_errors += 1;
+                    // Warn once per batch; the caller counts every drop.
+                    if parse_errors == 1 {
+                        warn!(error = %e, row = row_idx, name = %self.name, "Failed to parse JSON, skipping row");
+                    }
                     continue;
                 }
             };
@@ -269,6 +287,7 @@ impl JsonExtractPlan {
         let combined_schema = Schema::new(all_fields);
         RecordBatch::try_new(Arc::new(combined_schema), all_arrays)
             .context("Failed to create RecordBatch from JSON extract")
+            .map(|batch| (batch, parse_errors))
     }
 }
 
@@ -697,6 +716,20 @@ mod tests {
         assert_eq!(col("rf").value(0), 313);
         assert!(col("rf_missing_key").is_null(0));
         assert!(col("rf_out_of_range").is_null(0));
+    }
+
+    #[test]
+    fn integers_wider_than_u64_do_not_drop_the_row() {
+        // 2^64 (one past u64::MAX): what some producers emit for a u64
+        // "all bits set" sentinel after round-tripping it through a double.
+        // The wide value sits in a field we do not extract; the row must survive.
+        let json = r#"{"a":18446744073709552000,"b":{"keep":42}}"#;
+        let plan = JsonExtractPlan::compile("t", "data", "$", &[spec("$.b.keep", "keep", "i32")]);
+        let (batch, parse_errors) = plan.extract_batch_with_stats(&[json, "not json"], &[], &[]).unwrap();
+        assert_eq!(batch.num_rows(), 1);
+        assert_eq!(parse_errors, 1);
+        let keep = batch.column_by_name("keep").unwrap().as_any().downcast_ref::<Int32Array>().unwrap();
+        assert_eq!(keep.value(0), 42);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 name = "flexstream"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "FlexStream — Purpose-built stateful Kafka-to-*Flex processing engine"
 authors = ["FlexStream Contributors"]
 
@@ -24,7 +25,7 @@ arrow-json  = "54"
 apache-avro = "0.17"
 
 # ─── JSON (fast path for statpush pattern) ───
-simd-json  = "0.14"
+simd-json  = { version = "0.14", features = ["big-int-as-float"] }
 serde_json = { workspace = true }
 
 # ─── GCS ───

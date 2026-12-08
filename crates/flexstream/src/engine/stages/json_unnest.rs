@@ -30,7 +30,7 @@ impl Stage for JsonUnnestStage {
     async fn process(
         &self,
         input: StageBatch,
-        _ctx: &StageContext,
+        ctx: &StageContext,
     ) -> Result<Vec<StageBatch>> {
         let batch = &input.batch;
         let num_rows = batch.num_rows();
@@ -76,7 +76,17 @@ impl Stage for JsonUnnestStage {
                 },
             };
 
-            match plan.extract_batch(&data_refs, &broadcast_arrays, &broadcast_fields) {
+            let extracted = plan
+                .extract_batch_with_stats(&data_refs, &broadcast_arrays, &broadcast_fields)
+                .map(|(batch, parse_errors)| {
+                    if parse_errors > 0 {
+                        ctx.metrics.warnings_total
+                            .with_label_values(&["json_unnest_parse"])
+                            .inc_by(parse_errors);
+                    }
+                    batch
+                });
+            match extracted {
                 Ok(unnested) if unnested.num_rows() > 0 => {
                     // Inject literal columns (e.g., direction = "rl")
                     let unnested = if !literal_cols.is_empty() {
